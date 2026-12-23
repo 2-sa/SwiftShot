@@ -449,7 +449,7 @@ void TrayIconService::ShowMenu() {
 }
 
 void TrayIconService::ShowNotification(const std::wstring& title, const std::wstring& message) {
-    if (!_added || !_hwnd) {
+    if (!_added || !_hwnd || !_notificationsEnabled) {
         return;
     }
     _updateBalloonActive = false;
@@ -466,7 +466,7 @@ void TrayIconService::ShowNotification(const std::wstring& title, const std::wst
 }
 
 void TrayIconService::ShowUpdateNotification(const std::wstring& title, const std::wstring& message) {
-    if (!_added || !_hwnd) {
+    if (!_added || !_hwnd || !_notificationsEnabled) {
         return;
     }
     _updateBalloonActive = true;

@@ -16,7 +16,7 @@ namespace {
 
 constexpr wchar_t kSettingsClassName[] = L"SnapZeroSettingsWindow";
 constexpr int kWinW = 420;
-constexpr int kWinH = 286;
+constexpr int kWinH = 334;
 
 D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
     return D2D1::ColorF(
@@ -42,6 +42,7 @@ const D2D1_RECT_F kTab2       = Rc(170, 46, 70, 28); // الصيغة
 const D2D1_RECT_F kTab3       = Rc(90, 46, 74, 28);  // التحديث
 const D2D1_RECT_F kBrowseBtn  = Rc(16, 120, 76, 32);
 const D2D1_RECT_F kStartupRow = Rc(16, 166, 388, 40);
+const D2D1_RECT_F kNotifRow   = Rc(16, 214, 388, 40);
 
 const D2D1_RECT_F kHotkeyBox  = Rc(168, 120, 236, 34);
 const D2D1_RECT_F kResetBtn   = Rc(16, 120, 142, 34);
@@ -52,8 +53,8 @@ const D2D1_RECT_F kFmtJpgCard = Rc(16, 120, 189, 70);
 const D2D1_RECT_F kUpdateCard = Rc(16, 104, 388, 66);
 const D2D1_RECT_F kUpdateBtn  = Rc(28, 122, 124, 30);
 
-const D2D1_RECT_F kSaveBtn    = Rc(16, 238, 84, 32);
-const D2D1_RECT_F kCancelBtn  = Rc(108, 238, 74, 32);
+const D2D1_RECT_F kSaveBtn    = Rc(16, 286, 84, 32);
+const D2D1_RECT_F kCancelBtn  = Rc(108, 286, 74, 32);
 
 } // namespace
 
@@ -521,6 +522,17 @@ void SettingsWindow::Render() {
         const float cx = _settings.startWithWindows ? 56.0f : 38.0f;
         _brush->SetColor(Hex(0xFFFFFF));
         _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, 186.0f), 7.0f, 7.0f), _brush.Get());
+
+        // Show notifications toggle row.
+        fillRound(kNotifRow, 8.0f, Hex(0x2B2D31));
+        strokeRound(kNotifRow, 8.0f, Hex(0x313338));
+        drawTxt(L"إظهار الإشعارات", Rc(72, 214, 320, 40), _bodyFmt.Get(), Hex(0xF2F3F5));
+
+        const D2D1_RECT_F notifTrack = Rc(28, 224, 38, 20);
+        fillRound(notifTrack, 10.0f, _settings.showNotifications ? Hex(0x5865F2) : Hex(0x4E5058));
+        const float ncx = _settings.showNotifications ? 56.0f : 38.0f;
+        _brush->SetColor(Hex(0xFFFFFF));
+        _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ncx, 234.0f), 7.0f, 7.0f), _brush.Get());
     } else if (_activeTab == 1) {
         drawTxt(L"اختصار الالتقاط", Rc(16, 94, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
         fillRound(kHotkeyBox, 8.0f, Hex(0x2B2D31));
@@ -568,7 +580,7 @@ void SettingsWindow::Render() {
 
     // Footer divider & buttons.
     _brush->SetColor(Hex(0x313338));
-    _rt->DrawLine(D2D1::Point2F(0, 228), D2D1::Point2F(kWinW, 228), _brush.Get(), 1.0f);
+    _rt->DrawLine(D2D1::Point2F(0, 276), D2D1::Point2F(kWinW, 276), _brush.Get(), 1.0f);
 
     fillRound(kCancelBtn, 8.0f, Hex(0x2B2D31));
     strokeRound(kCancelBtn, 8.0f, Hex(0x313338));
@@ -609,6 +621,9 @@ void SettingsWindow::OnLButtonDown(int x, int y) {
             BrowseFolder();
         } else if (Contains(kStartupRow, x, y)) {
             _settings.startWithWindows = !_settings.startWithWindows;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (Contains(kNotifRow, x, y)) {
+            _settings.showNotifications = !_settings.showNotifications;
             InvalidateRect(_hwnd, nullptr, FALSE);
         }
     } else if (_activeTab == 1) {

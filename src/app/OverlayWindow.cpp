@@ -1389,7 +1389,7 @@ void OverlayWindow::ExecuteCopy() {
     PixelBuffer finalImg = ComposeSelection();
     if (!finalImg.empty() && ImageExportService::CopyToClipboard(_hwnd, finalImg)) {
         if (_onNotify) {
-            _onNotify(L"SnapZero", L"نُسخت الصورة إلى الحافظة.");
+            _onNotify(L"SwiftShot", L"نُسخت الصورة إلى الحافظة.");
         }
     }
     CloseSafely();
@@ -1452,10 +1452,10 @@ void OverlayWindow::ExecuteSave() {
                 if (ImageExportService::SaveCleanImage(finalImg, savePath, fmt)) {
                     saved = true;
                     if (_onNotify) {
-                        _onNotify(L"SnapZero", L"حُفظت الصورة بنجاح.");
+                        _onNotify(L"SwiftShot", L"حُفظت الصورة بنجاح.");
                     }
                 } else if (_onNotify) {
-                    _onNotify(L"SnapZero", L"تعذّر حفظ الصورة.");
+                    _onNotify(L"SwiftShot", L"تعذّر حفظ الصورة.");
                 }
             }
         }
