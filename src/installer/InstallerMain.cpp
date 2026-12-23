@@ -5,6 +5,7 @@
 #include <d2d1.h>
 #include <dwmapi.h>
 #include <dwrite.h>
+#include <wincodec.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 
@@ -43,6 +44,7 @@ struct SplashState {
     ComPtr<IDWriteFactory> dwrite;
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<ID2D1Bitmap> iconBmp;
     ComPtr<IDWriteTextFormat> titleFmt;
     ComPtr<IDWriteTextFormat> statusFmt;
     ComPtr<IDWriteTextFormat> errFmt;
@@ -56,6 +58,35 @@ D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
         static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
         static_cast<float>(rgb & 0xFF) / 255.0f,
         a);
+}
+
+ComPtr<ID2D1Bitmap> LoadInstallerIconBitmap(ID2D1RenderTarget* rt) {
+    if (!rt) return nullptr;
+    HICON hIcon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(IDI_INSTALLER),
+        IMAGE_ICON, 128, 128, LR_DEFAULTCOLOR));
+    if (!hIcon) return nullptr;
+
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> wicBmp;
+    ComPtr<IWICFormatConverter> converter;
+    ComPtr<ID2D1Bitmap> d2dBmp;
+
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+        SUCCEEDED(wic->CreateBitmapFromHICON(hIcon, &wicBmp)) &&
+        SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(
+            wicBmp.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr, 0.0,
+            WICBitmapPaletteTypeCustom))) {
+        rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &d2dBmp);
+    }
+
+    DestroyIcon(hIcon);
+    return d2dBmp;
 }
 
 void EnsureRt(SplashState& s) {
@@ -73,6 +104,7 @@ void EnsureRt(SplashState& s) {
         &s.rt);
     if (s.rt) {
         s.rt->CreateSolidColorBrush(Hex(0xFFFFFF), &s.brush);
+        s.iconBmp = LoadInstallerIconBitmap(s.rt.Get());
     }
 }
 
@@ -95,22 +127,12 @@ void RenderSplash(SplashState& s) {
 
     strokeRound(0.5f, 0.5f, static_cast<float>(s.width) - 1.0f, static_cast<float>(s.height) - 1.0f, 12.0f, Hex(0x313338), 1.0f);
 
-    if (!s.uninstallMode) {
-        // Discord-like viewfinder badge.
-        const float bx = 130.0f;
-        const float by = 48.0f;
-        fillRound(bx, by, 60.0f, 60.0f, 14.0f, Hex(0x5865F2));
-        s.brush->SetColor(Hex(0xFFFFFF));
-        const float l = bx + 16, r = bx + 44, t = by + 16, b = by + 44, a = 8;
-        s.rt->DrawLine(D2D1::Point2F(l, t + a), D2D1::Point2F(l, t), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(l, t), D2D1::Point2F(l + a, t), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(r - a, t), D2D1::Point2F(r, t), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(r, t), D2D1::Point2F(r, t + a), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(l, b - a), D2D1::Point2F(l, b), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(l, b), D2D1::Point2F(l + a, b), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(r - a, b), D2D1::Point2F(r, b), s.brush.Get(), 2.8f);
-        s.rt->DrawLine(D2D1::Point2F(r, b), D2D1::Point2F(r, b - a), s.brush.Get(), 2.8f);
-        s.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx + 30.0f, by + 30.0f), 4.5f, 4.5f), s.brush.Get());
+    if (!s.uninstallMode && s.iconBmp) {
+        s.rt->DrawBitmap(
+            s.iconBmp.Get(),
+            D2D1::RectF(126.0f, 44.0f, 194.0f, 112.0f),
+            1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
     const float titleY = s.uninstallMode ? 36.0f : 126.0f;
@@ -153,6 +175,7 @@ void RenderSplash(SplashState& s) {
     }
 
     if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+        s.iconBmp.Reset();
         s.brush.Reset();
         s.rt.Reset();
     }
@@ -229,6 +252,7 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     SplashState state;
     g_state = &state;
     if (lpCmdLine && wcsstr(lpCmdLine, L"--uninstall") != nullptr) {
@@ -290,6 +314,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         sx, sy, physW, physH,
         nullptr, nullptr, hInstance, nullptr);
     if (!state.hwnd) {
+        if (SUCCEEDED(coHr)) CoUninitialize();
         return 1;
     }
 
@@ -320,6 +345,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    state.iconBmp.Reset();
     state.brush.Reset();
     state.rt.Reset();
     state.titleFmt.Reset();
@@ -328,5 +354,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     state.dwrite.Reset();
     state.d2d.Reset();
     g_state = nullptr;
+    if (SUCCEEDED(coHr)) CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
