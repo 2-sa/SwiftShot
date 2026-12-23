@@ -78,7 +78,7 @@ SNAPZERO_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService)
     if (std::filesystem::exists(updateServicePath)) {
         const std::string updateContent = ReadAllText(updateServicePath);
         ASSERT_TRUE(updateContent.find("api.github.com") != std::string::npos);
-        ASSERT_TRUE(updateContent.find("/repos/2-sa/SnapZero/releases/latest") != std::string::npos);
+        ASSERT_TRUE(updateContent.find("/repos/2-sa/SwiftShot/releases/latest") != std::string::npos);
         ASSERT_TRUE(updateContent.find("IsAllowedGitHubHost") != std::string::npos);
     }
 }
