@@ -31,6 +31,7 @@ struct SplashState {
     HWND hwnd = nullptr;
     int width = 320;
     int height = 320;
+    float dpiScale = 1.0f;
     bool uninstallMode = false;
     int percent = 5;
     std::wstring status = L"جارٍ التجهيز...";
@@ -59,9 +60,16 @@ D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
 
 void EnsureRt(SplashState& s) {
     if (s.rt || !s.hwnd || !s.d2d) return;
+    RECT rc{};
+    GetClientRect(s.hwnd, &rc);
+    const UINT32 pxW = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
+    const UINT32 pxH = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
     s.d2d->CreateHwndRenderTarget(
-        D2D1::RenderTargetProperties(),
-        D2D1::HwndRenderTargetProperties(s.hwnd, D2D1::SizeU(static_cast<UINT32>(s.width), static_cast<UINT32>(s.height))),
+        D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f),
+        D2D1::HwndRenderTargetProperties(s.hwnd, D2D1::SizeU(pxW, pxH)),
         &s.rt);
     if (s.rt) {
         s.rt->CreateSolidColorBrush(Hex(0xFFFFFF), &s.brush);
@@ -73,6 +81,7 @@ void RenderSplash(SplashState& s) {
     if (!s.rt) return;
 
     s.rt->BeginDraw();
+    s.rt->SetTransform(D2D1::Matrix3x2F::Scale(s.dpiScale, s.dpiScale));
     s.rt->Clear(Hex(0x1E1F22));
 
     auto fillRound = [&](float x, float y, float w, float h, float r, D2D1_COLOR_F c) {
@@ -161,8 +170,9 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_ERASEBKGND:
             return 1;
         case WM_LBUTTONDOWN: {
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
+            const float scale = (g_state && g_state->dpiScale > 0.0f) ? g_state->dpiScale : 1.0f;
+            const int x = static_cast<int>(GET_X_LPARAM(lParam) / scale);
+            const int y = static_cast<int>(GET_Y_LPARAM(lParam) / scale);
             if (g_state && g_state->failed && x >= 110 && x <= 210 && y >= g_state->height - 46 && y <= g_state->height - 16) {
                 PostQuitMessage(1);
                 return 0;
@@ -259,15 +269,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
-    const int sx = (GetSystemMetrics(SM_CXSCREEN) - state.width) / 2;
-    const int sy = (GetSystemMetrics(SM_CYSCREEN) - state.height) / 2;
+    const UINT sysDpi = GetDpiForSystem();
+    state.dpiScale = (sysDpi > 0) ? (static_cast<float>(sysDpi) / 96.0f) : 1.0f;
+    const int physW = static_cast<int>(state.width * state.dpiScale);
+    const int physH = static_cast<int>(state.height * state.dpiScale);
+    const int sx = (GetSystemMetrics(SM_CXSCREEN) - physW) / 2;
+    const int sy = (GetSystemMetrics(SM_CYSCREEN) - physH) / 2;
     state.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_APPWINDOW,
         kClassName,
         L"SnapZero Setup",
         WS_POPUP | WS_VISIBLE,
-        sx, sy, state.width, state.height,
+        sx, sy, physW, physH,
         nullptr, nullptr, hInstance, nullptr);
+    if (!state.hwnd) {
+        return 1;
+    }
 
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(state.hwnd, 33, &cornerPref, sizeof(cornerPref));
@@ -276,12 +293,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     const bool uninstall = state.uninstallMode;
     std::thread([hwnd, uninstall]() {
         auto progress = [hwnd](int pct, const std::wstring& status) {
-            PostMessageW(hwnd, kMsgProgress, 0, reinterpret_cast<LPARAM>(new ProgressPayload{pct, status}));
+            auto* payload = new ProgressPayload{pct, status};
+            if (!PostMessageW(hwnd, kMsgProgress, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
         };
         InstallResult res = uninstall
             ? InstallEngine::Uninstall(progress)
             : InstallEngine::Install(progress);
-        PostMessageW(hwnd, kMsgDone, 0, reinterpret_cast<LPARAM>(new InstallResult(std::move(res))));
+        auto* heapRes = new InstallResult(std::move(res));
+        if (!PostMessageW(hwnd, kMsgDone, 0, reinterpret_cast<LPARAM>(heapRes))) {
+            delete heapRes;
+        }
     }).detach();
 
     MSG msg{};

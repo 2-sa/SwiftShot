@@ -332,10 +332,20 @@ bool GitHubReleaseParser::IsAllowedGitHubHost(std::string_view url) noexcept {
     }
 
     std::string_view rest = url.substr(kScheme.size());
-    const size_t endHost = rest.find_first_of("/?#:");
-    const std::string_view host = endHost == std::string_view::npos ? rest : rest.substr(0, endHost);
+    const size_t endHost = rest.find_first_of("/?#");
+    std::string_view host = endHost == std::string_view::npos ? rest : rest.substr(0, endHost);
     if (host.empty()) {
         return false;
+    }
+
+    // Reject explicit non-443 ports (e.g. https://github.com:8443/...).
+    const size_t colon = host.find(':');
+    if (colon != std::string_view::npos) {
+        const std::string_view port = host.substr(colon + 1);
+        if (port != "443") {
+            return false;
+        }
+        host = host.substr(0, colon);
     }
 
     constexpr std::array<std::string_view, 4> kAllowedHosts = {

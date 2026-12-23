@@ -33,6 +33,8 @@ SNAPZERO_TEST(IsAllowedGitHubHost_AllowsOnlyHttpsGitHubHosts) {
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("http://github.com/2-sa/SnapZero"));
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://evil.example/SnapZero-Setup.exe"));
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com.evil.example/file"));
+    ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com:8443/2-sa/SnapZero"));
+    ASSERT_TRUE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com:443/2-sa/SnapZero"));
 }
 
 SNAPZERO_TEST(TryParseLatestRelease_FiltersUnsafeAssetUrls) {

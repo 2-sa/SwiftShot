@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 using Microsoft::WRL::ComPtr;
 
@@ -404,9 +405,24 @@ void OverlayWindow::UpdateToolbarRects() {
         return;
     }
 
-    const IntRect screenLocal{0, 0, _virtualBounds.width, _virtualBounds.height};
+    const POINT centerPt{
+        _virtualBounds.x + _selection.x + _selection.width / 2,
+        _virtualBounds.y + _selection.y + _selection.height / 2,
+    };
+    IntRect monitorLocal{0, 0, _virtualBounds.width, _virtualBounds.height};
+    HMONITOR hMon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        monitorLocal = IntRect{
+            mi.rcMonitor.left - _virtualBounds.x,
+            mi.rcMonitor.top - _virtualBounds.y,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+        }.Intersect(IntRect{0, 0, _virtualBounds.width, _virtualBounds.height});
+    }
     const auto layout = ToolbarPositioner::Compute(
-        _selection, screenLocal, kHorizBarW, kHorizBarH, kVertBarW, kVertBarH);
+        _selection, monitorLocal, kHorizBarW, kHorizBarH, kVertBarW, kVertBarH);
     _horizontalBarRect = layout.horizontalRect;
     _verticalBarRect = layout.verticalRect;
 
@@ -715,12 +731,25 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem
                 rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush.Get(), item.strokeWidth, _roundStroke.Get());
             }
             break;
-        case ToolKind::Highlighter:
+        case ToolKind::Highlighter: {
             brush->SetOpacity(0.35f);
-            for (size_t i = 1; i < item.points.size(); ++i) {
-                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush.Get(), item.strokeWidth * 4.5f, _roundStroke.Get());
+            if (item.points.size() >= 2 && _d2dFactory) {
+                ComPtr<ID2D1PathGeometry> geom;
+                if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&geom))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geom->Open(&sink))) {
+                        sink->BeginFigure(pt(item.points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                        for (size_t i = 1; i < item.points.size(); ++i) {
+                            sink->AddLine(pt(item.points[i]));
+                        }
+                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink->Close();
+                        rt->DrawGeometry(geom.Get(), brush.Get(), item.strokeWidth * 4.5f, _roundStroke.Get());
+                    }
+                }
             }
             break;
+        }
         case ToolKind::Line:
             rt->DrawLine(pt(item.start), pt(item.end), brush.Get(), item.strokeWidth, _roundStroke.Get());
             break;
@@ -892,30 +921,34 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
         _colorPopoverOpen = false;
     }
 
-    if (_hasSelection && HitTestVerticalBar(x, y, idx)) {
-        CommitInlineText();
-        if (idx < 7) {
-            const auto clicked = static_cast<ToolKind>(idx);
-            if (_activeTool == clicked) {
-                _activeTool.reset();
-            } else {
-                _activeTool = clicked;
+    if (_hasSelection && _verticalBarRect.Contains(x, y)) {
+        if (HitTestVerticalBar(x, y, idx)) {
+            CommitInlineText();
+            if (idx < 7) {
+                const auto clicked = static_cast<ToolKind>(idx);
+                if (_activeTool == clicked) {
+                    _activeTool.reset();
+                } else {
+                    _activeTool = clicked;
+                }
+            } else if (idx == 7) {
+                _colorPopoverOpen = !_colorPopoverOpen;
+            } else if (idx == 8) {
+                ExecuteUndo();
             }
-        } else if (idx == 7) {
-            _colorPopoverOpen = !_colorPopoverOpen;
-        } else if (idx == 8) {
-            ExecuteUndo();
+            InvalidateRect(_hwnd, nullptr, FALSE);
         }
-        InvalidateRect(_hwnd, nullptr, FALSE);
-        return;
+        return; // Always consume clicks inside bar padding/separators.
     }
 
-    if (_hasSelection && HitTestHorizontalBar(x, y, idx)) {
-        CommitInlineText();
-        if (idx == 0) ExecuteCopy();
-        else if (idx == 1) ExecuteSave();
-        else if (idx == 2) CloseSafely();
-        return;
+    if (_hasSelection && _horizontalBarRect.Contains(x, y)) {
+        if (HitTestHorizontalBar(x, y, idx)) {
+            CommitInlineText();
+            if (idx == 0) ExecuteCopy();
+            else if (idx == 1) ExecuteSave();
+            else if (idx == 2) CloseSafely();
+        }
+        return; // Always consume clicks inside bar padding/separators.
     }
 
     if (_textEdit) {
@@ -1079,6 +1112,9 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
                 static_cast<int>(_activeItem->end.x),
                 static_cast<int>(_activeItem->end.y)).Intersect(_selection);
             if (!region.empty()) {
+                // Store clipped bounds so Undo replay never pixelates outside the selection.
+                _activeItem->start = PointF{static_cast<float>(region.x), static_cast<float>(region.y)};
+                _activeItem->end = PointF{static_cast<float>(region.right()), static_cast<float>(region.bottom())};
                 PixelateFilter::ApplyInPlace(_workingBuffer, region, _activeItem->pixelBlockSize);
                 RebuildCaptureBitmap();
                 _undoStack.Push(std::move(*_activeItem));
@@ -1145,7 +1181,7 @@ void OverlayWindow::UpdateCursor(int x, int y) {
                 SetCursor(_penCursor ? _penCursor : LoadCursorW(nullptr, IDC_CROSS));
                 return;
             default:
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
                 return;
         }
     }
@@ -1253,6 +1289,7 @@ void OverlayWindow::ExecuteSave() {
         dlg->SetDefaultFolder(folderItem.Get());
     }
 
+    bool saved = false;
     if (SUCCEEDED(dlg->Show(_hwnd))) {
         ComPtr<IShellItem> resultItem;
         if (SUCCEEDED(dlg->GetResult(&resultItem))) {
@@ -1262,20 +1299,36 @@ void OverlayWindow::ExecuteSave() {
                 CoTaskMemFree(rawPath);
 
                 ImageFormat fmt = _settings.defaultFormat;
-                UINT typeIndex = 0;
-                if (SUCCEEDED(dlg->GetFileTypeIndex(&typeIndex))) {
-                    fmt = (typeIndex == 2) ? ImageFormat::Jpg : ImageFormat::Png;
+                const std::wstring ext = std::filesystem::path(savePath).extension().wstring();
+                if (_wcsicmp(ext.c_str(), L".jpg") == 0 || _wcsicmp(ext.c_str(), L".jpeg") == 0) {
+                    fmt = ImageFormat::Jpg;
+                } else if (_wcsicmp(ext.c_str(), L".png") == 0) {
+                    fmt = ImageFormat::Png;
+                } else {
+                    UINT typeIndex = 0;
+                    if (SUCCEEDED(dlg->GetFileTypeIndex(&typeIndex))) {
+                        fmt = (typeIndex == 2) ? ImageFormat::Jpg : ImageFormat::Png;
+                    }
                 }
+
                 if (ImageExportService::SaveCleanImage(finalImg, savePath, fmt)) {
+                    saved = true;
                     if (_onNotify) {
                         _onNotify(L"SnapZero", L"حُفظت الصورة بنجاح.");
                     }
+                } else if (_onNotify) {
+                    _onNotify(L"SnapZero", L"تعذّر حفظ الصورة.");
                 }
             }
         }
     }
 
-    CloseSafely();
+    if (saved) {
+        CloseSafely();
+    } else if (_hwnd) {
+        SetFocus(_hwnd);
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
 }
 
 } // namespace snapzero

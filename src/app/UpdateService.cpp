@@ -19,6 +19,8 @@ namespace {
 
 constexpr const char* kLatestReleaseApiUrl =
     "https://api.github.com/repos/2-sa/SnapZero/releases/latest";
+constexpr int kMaxRedirects = 5;
+constexpr uint64_t kMaxDownloadBytes = 50ULL * 1024 * 1024; // 50 MB safety cap
 
 struct WinHttpHandle {
     HINTERNET handle = nullptr;
@@ -33,18 +35,18 @@ struct WinHttpHandle {
     explicit operator bool() const noexcept { return handle != nullptr; }
 };
 
-std::wstring GetFinalUrl(HINTERNET request) {
+std::wstring GetHeaderString(HINTERNET request, DWORD queryFlag) {
     DWORD size = 0;
-    WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &size);
+    WinHttpQueryHeaders(request, queryFlag, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
     if (size == 0) return {};
-    std::wstring url(size / sizeof(wchar_t), L'\0');
-    if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, url.data(), &size)) {
+    std::wstring out(size / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, queryFlag, WINHTTP_HEADER_NAME_BY_INDEX, out.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
         return {};
     }
-    if (!url.empty() && url.back() == L'\0') {
-        url.pop_back();
+    while (!out.empty() && out.back() == L'\0') {
+        out.pop_back();
     }
-    return url;
+    return out;
 }
 
 bool CrackHttpsUrl(
@@ -77,6 +79,110 @@ bool CrackHttpsUrl(
     return true;
 }
 
+// Opens an HTTPS GET request, manually following redirects ONLY to allowed GitHub HTTPS hosts.
+bool SendValidatedGet(
+    const std::string& initialUrl,
+    const std::wstring& userAgent,
+    const std::wstring& acceptHeader,
+    DWORD connectTimeoutMs,
+    DWORD receiveTimeoutMs,
+    WinHttpHandle& outSession,
+    WinHttpHandle& outConnect,
+    WinHttpHandle& outRequest,
+    std::wstring& outError) {
+    std::string currentUrl = initialUrl;
+
+    for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+        std::wstring host;
+        std::wstring path;
+        INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
+        if (!CrackHttpsUrl(currentUrl, host, path, port)) {
+            outError = L"رابط التحديث غير مسموح.";
+            return false;
+        }
+
+        WinHttpHandle session(WinHttpOpen(
+            userAgent.c_str(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0));
+        if (!session) {
+            outError = L"تعذّر تهيئة الاتصال.";
+            return false;
+        }
+        WinHttpSetTimeouts(session, connectTimeoutMs, connectTimeoutMs, connectTimeoutMs, receiveTimeoutMs);
+
+        WinHttpHandle connect(WinHttpConnect(session, host.c_str(), port, 0));
+        if (!connect) {
+            outError = L"تعذّر الاتصال بخادم GitHub.";
+            return false;
+        }
+
+        WinHttpHandle request(WinHttpOpenRequest(
+            connect, L"GET", path.c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+        if (!request) {
+            outError = L"تعذّر إنشاء طلب التحديث.";
+            return false;
+        }
+
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+        if (!acceptHeader.empty()) {
+            const std::wstring hdr = L"Accept: " + acceptHeader + L"\r\n";
+            WinHttpAddRequestHeaders(request, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        }
+
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(request, nullptr)) {
+            outError = L"تعذّر الوصول إلى GitHub.";
+            return false;
+        }
+
+        DWORD statusCode = 0;
+        DWORD statusSize = sizeof(statusCode);
+        if (!WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &statusCode,
+                &statusSize,
+                WINHTTP_NO_HEADER_INDEX)) {
+            outError = L"تعذّرت قراءة استجابة الخادم.";
+            return false;
+        }
+
+        if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
+            const std::wstring loc = GetHeaderString(request, WINHTTP_QUERY_LOCATION);
+            const std::string locUtf8 = WideToUtf8(loc);
+            if (locUtf8.empty() || !GitHubReleaseParser::IsAllowedGitHubHost(locUtf8)) {
+                outError = L"وجهة إعادة التوجيه غير موثوقة.";
+                return false;
+            }
+            currentUrl = locUtf8;
+            continue;
+        }
+
+        if (statusCode < 200 || statusCode >= 300) {
+            outError = L"استجابة غير متوقعة من GitHub.";
+            return false;
+        }
+
+        outSession.handle = session.handle;
+        session.handle = nullptr;
+        outConnect.handle = connect.handle;
+        connect.handle = nullptr;
+        outRequest.handle = request.handle;
+        request.handle = nullptr;
+        return true;
+    }
+
+    outError = L"تجاوز عدد عمليات إعادة التوجيه المسموح.";
+    return false;
+}
+
 bool HttpGetToString(
     const std::string& url,
     const std::wstring& userAgent,
@@ -87,78 +193,24 @@ bool HttpGetToString(
     outBody.clear();
     outError.clear();
 
-    std::wstring host;
-    std::wstring path;
-    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
-    if (!CrackHttpsUrl(url, host, path, port)) {
-        outError = L"رابط التحديث غير مسموح.";
-        return false;
-    }
-
-    WinHttpHandle session(WinHttpOpen(
-        userAgent.c_str(),
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0));
-    if (!session) {
-        outError = L"تعذّر تهيئة الاتصال.";
-        return false;
-    }
-    WinHttpSetTimeouts(session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
-    WinHttpHandle connect(WinHttpConnect(session, host.c_str(), port, 0));
-    if (!connect) {
-        outError = L"تعذّر الاتصال بخادم GitHub.";
-        return false;
-    }
-
-    WinHttpHandle request(WinHttpOpenRequest(
-        connect, L"GET", path.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-    if (!request) {
-        outError = L"تعذّر إنشاء طلب التحديث.";
-        return false;
-    }
-
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    if (!acceptHeader.empty()) {
-        const std::wstring hdr = L"Accept: " + acceptHeader + L"\r\n";
-        WinHttpAddRequestHeaders(request, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
-    }
-
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, nullptr)) {
-        outError = L"تعذّر الوصول إلى GitHub.";
-        return false;
-    }
-
-    const std::wstring finalUrl = GetFinalUrl(request);
-    if (!finalUrl.empty() && !GitHubReleaseParser::IsAllowedGitHubHost(WideToUtf8(finalUrl))) {
-        outError = L"وجهة إعادة التوجيه غير موثوقة.";
-        return false;
-    }
-
-    DWORD statusCode = 0;
-    DWORD statusSize = sizeof(statusCode);
-    if (!WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &statusCode,
-            &statusSize,
-            WINHTTP_NO_HEADER_INDEX) ||
-        statusCode < 200 || statusCode >= 300) {
-        outError = L"استجابة غير متوقعة من GitHub.";
+    WinHttpHandle session;
+    WinHttpHandle connect;
+    WinHttpHandle request;
+    if (!SendValidatedGet(url, userAgent, acceptHeader, timeoutMs, timeoutMs, session, connect, request, outError)) {
         return false;
     }
 
     constexpr size_t kMaxBytes = 2 * 1024 * 1024;
     std::vector<char> chunk(16384);
-    DWORD bytesRead = 0;
-    while (WinHttpReadData(request, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead) && bytesRead > 0) {
+    for (;;) {
+        DWORD bytesRead = 0;
+        if (!WinHttpReadData(request, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead)) {
+            outError = L"انقطع الاتصال أثناء القراءة.";
+            return false;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
         if (outBody.size() + bytesRead > kMaxBytes) {
             outError = L"حجم بيانات الإصدار غير متوقع.";
             return false;
@@ -176,76 +228,21 @@ bool HttpDownloadToFile(
     std::wstring& outError) {
     outError.clear();
 
-    std::wstring host;
-    std::wstring path;
-    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
-    if (!CrackHttpsUrl(url, host, path, port)) {
-        outError = L"رابط التنزيل غير مسموح.";
-        return false;
-    }
-
-    WinHttpHandle session(WinHttpOpen(
-        userAgent.c_str(),
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0));
-    if (!session) {
-        outError = L"تعذّر تهيئة التنزيل.";
-        return false;
-    }
-    WinHttpSetTimeouts(session, 15000, 15000, 30000, 120000);
-
-    WinHttpHandle connect(WinHttpConnect(session, host.c_str(), port, 0));
-    if (!connect) {
-        outError = L"تعذّر الاتصال بخادم التنزيل.";
-        return false;
-    }
-
-    WinHttpHandle request(WinHttpOpenRequest(
-        connect, L"GET", path.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-    if (!request) {
-        outError = L"تعذّر بدء التنزيل.";
-        return false;
-    }
-
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, nullptr)) {
-        outError = L"تعذّر تنزيل التحديث.";
-        return false;
-    }
-
-    const std::wstring finalUrl = GetFinalUrl(request);
-    if (!finalUrl.empty() && !GitHubReleaseParser::IsAllowedGitHubHost(WideToUtf8(finalUrl))) {
-        outError = L"وجهة تنزيل غير موثوقة.";
-        return false;
-    }
-
-    DWORD statusCode = 0;
-    DWORD statusSize = sizeof(statusCode);
-    if (!WinHttpQueryHeaders(
-            request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &statusCode,
-            &statusSize,
-            WINHTTP_NO_HEADER_INDEX) ||
-        statusCode < 200 || statusCode >= 300) {
-        outError = L"تعذّر تنزيل ملف التثبيت.";
+    WinHttpHandle session;
+    WinHttpHandle connect;
+    WinHttpHandle request;
+    if (!SendValidatedGet(url, userAgent, L"", 15000, 120000, session, connect, request, outError)) {
         return false;
     }
 
     uint64_t contentLength = 0;
-    wchar_t lenBuf[64]{};
-    DWORD lenBufSize = sizeof(lenBuf);
-    if (WinHttpQueryHeaders(
-            request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-            lenBuf, &lenBufSize, WINHTTP_NO_HEADER_INDEX)) {
-        contentLength = _wcstoui64(lenBuf, nullptr, 10);
+    const std::wstring lenStr = GetHeaderString(request, WINHTTP_QUERY_CONTENT_LENGTH);
+    if (!lenStr.empty()) {
+        contentLength = _wcstoui64(lenStr.c_str(), nullptr, 10);
+        if (contentLength > kMaxDownloadBytes) {
+            outError = L"حجم ملف التحديث يتجاوز الحد المسموح.";
+            return false;
+        }
     }
 
     std::ofstream out(destPath, std::ios::binary | std::ios::trunc);
@@ -255,20 +252,35 @@ bool HttpDownloadToFile(
     }
 
     std::vector<char> chunk(65536);
-    DWORD bytesRead = 0;
     uint64_t totalRead = 0;
     int lastPercent = -1;
+    std::error_code ec;
 
-    while (WinHttpReadData(request, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead) && bytesRead > 0) {
+    for (;;) {
+        DWORD bytesRead = 0;
+        if (!WinHttpReadData(request, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead)) {
+            out.close();
+            std::filesystem::remove(destPath, ec);
+            outError = L"انقطع التنزيل قبل اكتماله.";
+            return false;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        totalRead += bytesRead;
+        if (totalRead > kMaxDownloadBytes) {
+            out.close();
+            std::filesystem::remove(destPath, ec);
+            outError = L"حجم ملف التحديث يتجاوز الحد المسموح.";
+            return false;
+        }
         out.write(chunk.data(), bytesRead);
         if (!out.good()) {
             out.close();
-            std::error_code ec;
             std::filesystem::remove(destPath, ec);
             outError = L"تعذّرت كتابة ملف التحديث.";
             return false;
         }
-        totalRead += bytesRead;
         if (onProgress && contentLength > 0) {
             const int pct = static_cast<int>(std::min<uint64_t>(100, (totalRead * 100) / contentLength));
             if (pct != lastPercent) {
@@ -281,7 +293,6 @@ bool HttpDownloadToFile(
     out.flush();
     out.close();
     if (totalRead == 0) {
-        std::error_code ec;
         std::filesystem::remove(destPath, ec);
         outError = L"ملف التحديث فارغ.";
         return false;
@@ -407,7 +418,12 @@ bool UpdateService::DownloadAndVerifyInstaller(
     }
 
     std::error_code ec;
-    const auto tempDir = std::filesystem::temp_directory_path() / "SnapZeroUpdates";
+    const auto baseTemp = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        outError = L"تعذّر الوصول لمجلد الملفات المؤقتة.";
+        return false;
+    }
+    const auto tempDir = baseTemp / "SnapZeroUpdates";
     std::filesystem::create_directories(tempDir, ec);
     const std::wstring destPath = (tempDir / (release.tagName + "-SnapZero-Setup.exe")).wstring();
 

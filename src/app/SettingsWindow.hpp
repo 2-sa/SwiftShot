@@ -8,8 +8,9 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
-#include <atomic>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -20,6 +21,12 @@ public:
     static constexpr UINT MsgUpdateCheckDone = WM_APP + 50;
     static constexpr UINT MsgUpdateProgress = WM_APP + 51;
     static constexpr UINT MsgUpdateInstallDone = WM_APP + 52;
+
+    struct AliveState {
+        std::mutex mtx;
+        HWND hwnd = nullptr;
+        bool alive = true;
+    };
 
     SettingsWindow(
         const AppSettings& currentSettings,
@@ -65,6 +72,8 @@ private:
     HWND _saveDirEdit = nullptr;
     HFONT _editFont = nullptr;
     HBRUSH _editBgBrush = nullptr;
+    float _dpiScale = 1.0f;
+    bool _destroying = false;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> _d2dFactory;
     Microsoft::WRL::ComPtr<IDWriteFactory> _dwriteFactory;
@@ -79,7 +88,7 @@ private:
     bool _listeningHotkey = false;
     bool _updateBusy = false;
     std::wstring _updateStatus;
-    std::atomic<bool> _alive{true};
+    std::shared_ptr<AliveState> _aliveState;
     int _hoverId = -1;
 };
 
