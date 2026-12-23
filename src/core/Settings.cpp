@@ -6,7 +6,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace snapzero {
+namespace swiftshot {
 
 std::string WideToUtf8(std::wstring_view wide) {
     if (wide.empty()) {
@@ -39,7 +39,7 @@ std::wstring Utf8ToWide(std::string_view utf8) {
 }
 
 namespace {
-std::wstring GetDefaultPicturesSnapZero() {
+std::wstring GetDefaultPicturesSwiftShot() {
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &rawPath)) && rawPath != nullptr) {
         std::wstring result = std::wstring(rawPath) + L"\\SwiftShot";
@@ -67,7 +67,7 @@ AppSettings AppSettings::CreateDefault(std::wstring defaultSaveDirectory) {
     s.hotkeyModifiers = 0;
     s.hotkeyVirtualKey = 0x2C; // VK_SNAPSHOT
     s.saveDirectory = defaultSaveDirectory.empty()
-        ? GetDefaultPicturesSnapZero()
+        ? GetDefaultPicturesSwiftShot()
         : std::move(defaultSaveDirectory);
     s.defaultFormat = ImageFormat::Png;
     s.startWithWindows = true;
@@ -163,4 +163,4 @@ bool SettingsStore::Save(const AppSettings& settings) const {
     return true;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

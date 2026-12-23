@@ -16,11 +16,11 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 
-constexpr wchar_t kOverlayClassName[] = L"SnapZeroOverlayWindow";
+constexpr wchar_t kOverlayClassName[] = L"SwiftShotOverlayWindow";
 constexpr int kBtnSize = 32;
 constexpr int kBarPad = 3;
 constexpr int kVertBarW = kBtnSize + kBarPad * 2;        // 38
@@ -207,7 +207,7 @@ bool OverlayWindow::Show() {
     _hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kOverlayClassName,
-        L"SnapZero Overlay",
+        L"SwiftShot Overlay",
         WS_POPUP | WS_VISIBLE,
         _virtualBounds.x,
         _virtualBounds.y,
@@ -1469,4 +1469,4 @@ void OverlayWindow::ExecuteSave() {
     }
 }
 
-} // namespace snapzero
+} // namespace swiftshot

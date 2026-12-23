@@ -1,15 +1,15 @@
-#define SNAPZERO_TEST_MAIN
+#define SWIFTSHOT_TEST_MAIN
 #include "TestRunner.hpp"
 
 #include "core/Geometry.hpp"
 #include "core/Imaging.hpp"
 
-using snapzero::IntRect;
-using snapzero::PixelBuffer;
-using snapzero::PixelateFilter;
-using snapzero::ScreenCoordinateMapper;
+using swiftshot::IntRect;
+using swiftshot::PixelBuffer;
+using swiftshot::PixelateFilter;
+using swiftshot::ScreenCoordinateMapper;
 
-SNAPZERO_TEST(FromPoints_NormalizesInvertedCoordinates) {
+SWIFTSHOT_TEST(FromPoints_NormalizesInvertedCoordinates) {
     const IntRect r = IntRect::FromPoints(200, 150, 10, 20);
     ASSERT_EQ(r.x, 10);
     ASSERT_EQ(r.y, 20);
@@ -19,7 +19,7 @@ SNAPZERO_TEST(FromPoints_NormalizesInvertedCoordinates) {
     ASSERT_EQ(r.bottom(), 150);
 }
 
-SNAPZERO_TEST(SelectionToBufferRect_HandlesNegativeMultiMonitorBounds) {
+SWIFTSHOT_TEST(SelectionToBufferRect_HandlesNegativeMultiMonitorBounds) {
     const IntRect virtualBounds{-1920, -100, 3840, 1180};
     const IntRect selection{-1000, -50, 400, 300};
     const IntRect mapped = ScreenCoordinateMapper::SelectionToBufferRect(selection, virtualBounds);
@@ -29,7 +29,7 @@ SNAPZERO_TEST(SelectionToBufferRect_HandlesNegativeMultiMonitorBounds) {
     ASSERT_EQ(mapped.height, 300);
 }
 
-SNAPZERO_TEST(SelectionToBufferRect_ClipsOutOfBoundsSelection) {
+SWIFTSHOT_TEST(SelectionToBufferRect_ClipsOutOfBoundsSelection) {
     const IntRect virtualBounds{-1920, 0, 3840, 1080};
     const IntRect selection{-2000, -20, 200, 120};
     const IntRect mapped = ScreenCoordinateMapper::SelectionToBufferRect(selection, virtualBounds);
@@ -39,14 +39,14 @@ SNAPZERO_TEST(SelectionToBufferRect_ClipsOutOfBoundsSelection) {
     ASSERT_EQ(mapped.height, 100);
 }
 
-SNAPZERO_TEST(SelectionToBufferRect_EmptyWhenCompletelyOutside) {
+SWIFTSHOT_TEST(SelectionToBufferRect_EmptyWhenCompletelyOutside) {
     const IntRect virtualBounds{0, 0, 1920, 1080};
     const IntRect selection{2000, 500, 100, 100};
     const IntRect mapped = ScreenCoordinateMapper::SelectionToBufferRect(selection, virtualBounds);
     ASSERT_TRUE(mapped.empty());
 }
 
-SNAPZERO_TEST(PixelBuffer_CropAndDeepCopyAreIndependent) {
+SWIFTSHOT_TEST(PixelBuffer_CropAndDeepCopyAreIndependent) {
     PixelBuffer src = PixelBuffer::Create(4, 4);
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
@@ -71,7 +71,7 @@ SNAPZERO_TEST(PixelBuffer_CropAndDeepCopyAreIndependent) {
     ASSERT_EQ(crop.pixels[3], static_cast<uint8_t>(0xFF));
 }
 
-SNAPZERO_TEST(PixelateFilter_AveragesRegionAndPreservesOutside) {
+SWIFTSHOT_TEST(PixelateFilter_AveragesRegionAndPreservesOutside) {
     PixelBuffer buf = PixelBuffer::Create(4, 4);
     // Top-left 2x2: half black, half white (expected average 127).
     for (int y = 0; y < 2; ++y) {

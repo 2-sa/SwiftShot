@@ -19,12 +19,12 @@
 #include <string>
 #include <thread>
 
-using namespace snapzero;
+using namespace swiftshot;
 
 namespace {
 
-constexpr wchar_t kMutexName[] = L"Local\\SnapZero_SingleInstance_Mutex";
-constexpr wchar_t kMsgClassName[] = L"SnapZeroHiddenMessageWindow";
+constexpr wchar_t kMutexName[] = L"Local\\SwiftShot_SingleInstance_Mutex";
+constexpr wchar_t kMsgClassName[] = L"SwiftShotHiddenMessageWindow";
 constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
 constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
 constexpr UINT kMsgInstallFinished = WM_APP + 22;
@@ -69,7 +69,7 @@ std::wstring GetSettingsFilePath() {
     wchar_t buf[MAX_PATH]{};
     const DWORD len = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
-        return std::wstring(buf, len) + L"\\SnapZero\\settings.json";
+        return std::wstring(buf, len) + L"\\SwiftShot\\settings.json";
     }
     return L"settings.json";
 }
@@ -401,7 +401,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    state.appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_SNAPZERO));
+    state.appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_SWIFTSHOT));
     if (!state.appIcon) {
         state.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }

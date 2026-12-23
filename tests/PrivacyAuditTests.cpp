@@ -26,8 +26,8 @@ std::string ReadAllText(const std::filesystem::path& path) {
 
 } // namespace
 
-SNAPZERO_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService) {
-    const std::filesystem::path root = SNAPZERO_SOURCE_DIR;
+SWIFTSHOT_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService) {
+    const std::filesystem::path root = SWIFTSHOT_SOURCE_DIR;
     const std::filesystem::path srcDir = root / "src";
     ASSERT_TRUE(std::filesystem::exists(srcDir));
 
@@ -51,13 +51,13 @@ SNAPZERO_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService)
 
         for (const char* token : kGloballyForbidden) {
             if (content.find(token) != std::string::npos) {
-                snapzero::test::Fail(__FILE__, __LINE__, rel + " contains forbidden token: " + token);
+                swiftshot::test::Fail(__FILE__, __LINE__, rel + " contains forbidden token: " + token);
             }
         }
 
         const bool isUpdateService = (rel == "src/app/UpdateService.cpp");
         if (!isUpdateService && content.find("winhttp") != std::string::npos) {
-            snapzero::test::Fail(__FILE__, __LINE__, rel + " must not reference winhttp outside src/app/UpdateService.cpp");
+            swiftshot::test::Fail(__FILE__, __LINE__, rel + " must not reference winhttp outside src/app/UpdateService.cpp");
         }
     }
 
@@ -68,7 +68,7 @@ SNAPZERO_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService)
         constexpr std::array<const char*, 3> kForbiddenLibs = {"wininet", "ws2_32", "urlmon"};
         for (const char* lib : kForbiddenLibs) {
             if (cmakeContent.find(lib) != std::string::npos) {
-                snapzero::test::Fail(__FILE__, __LINE__, std::string("CMakeLists.txt contains forbidden lib: ") + lib);
+                swiftshot::test::Fail(__FILE__, __LINE__, std::string("CMakeLists.txt contains forbidden lib: ") + lib);
             }
         }
     }

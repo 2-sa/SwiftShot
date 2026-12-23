@@ -3,7 +3,7 @@
 #include <Windows.h>
 #include <cstdint>
 
-namespace snapzero {
+namespace swiftshot {
 
 class GlobalHotkeyService {
 public:
@@ -20,4 +20,4 @@ private:
     bool _registered = false;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

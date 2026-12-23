@@ -14,7 +14,7 @@
 #include <optional>
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 class SettingsWindow {
 public:
@@ -96,4 +96,4 @@ private:
     int _hoverId = -1;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace snapzero {
+namespace swiftshot {
 
 IntRect IntRect::FromPoints(int x1, int y1, int x2, int y2) noexcept {
     const int minX = std::min(x1, x2);
@@ -46,4 +46,4 @@ IntRect ScreenCoordinateMapper::SelectionToBufferRect(
     };
 }
 
-} // namespace snapzero
+} // namespace swiftshot

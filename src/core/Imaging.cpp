@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace snapzero {
+namespace swiftshot {
 
 PixelBuffer PixelBuffer::Create(int w, int h) {
     PixelBuffer out;
@@ -117,4 +117,4 @@ void PixelateFilter::ApplyInPlace(PixelBuffer& buffer, const IntRect& region, in
     }
 }
 
-} // namespace snapzero
+} // namespace swiftshot

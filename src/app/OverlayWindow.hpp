@@ -13,7 +13,7 @@
 #include <functional>
 #include <optional>
 
-namespace snapzero {
+namespace swiftshot {
 
 class OverlayWindow {
 public:
@@ -124,4 +124,4 @@ private:
     bool _closing = false;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

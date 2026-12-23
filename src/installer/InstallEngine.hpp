@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 
-namespace snapzero::installer {
+namespace swiftshot::installer {
 
 struct InstallResult {
     bool success = false;
@@ -22,4 +22,4 @@ public:
     static bool LaunchInstalledApp(const std::wstring& exePath);
 };
 
-} // namespace snapzero::installer
+} // namespace swiftshot::installer

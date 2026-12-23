@@ -1,6 +1,6 @@
 #pragma once
 
-namespace snapzero {
+namespace swiftshot {
 
 struct IntRect {
     int x = 0;
@@ -23,4 +23,4 @@ public:
     static IntRect SelectionToBufferRect(const IntRect& selection, const IntRect& virtualBounds) noexcept;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

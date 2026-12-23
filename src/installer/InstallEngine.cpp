@@ -13,20 +13,16 @@
 #include <fstream>
 #include <vector>
 
-namespace snapzero::installer {
+namespace swiftshot::installer {
 
 namespace {
 
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SwiftShot";
-constexpr wchar_t kLegacyUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnapZero";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValueName[] = L"SwiftShot";
-constexpr wchar_t kLegacyRunValueName[] = L"SnapZero";
 constexpr wchar_t kAppExeName[] = L"SwiftShot.exe";
-constexpr wchar_t kLegacyAppExeName[] = L"SnapZero.exe";
 constexpr wchar_t kUninstallExeName[] = L"SwiftShot-Uninstall.exe";
 constexpr wchar_t kShortcutName[] = L"SwiftShot.lnk";
-constexpr wchar_t kLegacyShortcutName[] = L"SnapZero.lnk";
 
 std::wstring GetCurrentExePath() {
     wchar_t buf[MAX_PATH]{};
@@ -57,7 +53,7 @@ bool RetryIo(const std::function<bool()>& fn, int maxAttempts = 5, DWORD baseDel
     return false;
 }
 
-void StopRunningSnapZero() {
+void StopRunningSwiftShot() {
     const DWORD selfPid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
@@ -69,15 +65,14 @@ void StopRunningSnapZero() {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (pe.th32ProcessID != selfPid &&
-                (_wcsicmp(pe.szExeFile, kAppExeName) == 0 || _wcsicmp(pe.szExeFile, kLegacyAppExeName) == 0)) {
+            if (pe.th32ProcessID != selfPid && _wcsicmp(pe.szExeFile, kAppExeName) == 0) {
                 pids.push_back(pe.th32ProcessID);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
 
-    // Send graceful WM_CLOSE first so SnapZero removes its tray icon cleanly.
+    // Send graceful WM_CLOSE first so SwiftShot removes its tray icon cleanly.
     for (DWORD pid : pids) {
         struct EnumCtx { DWORD targetPid; };
         EnumCtx ctx{pid};
@@ -241,7 +236,7 @@ void RegisterUninstall(
     };
 
     setStr(L"DisplayName", L"SwiftShot");
-    setStr(L"DisplayVersion", SNAPZERO_VERSION_WIDE);
+    setStr(L"DisplayVersion", SWIFTSHOT_VERSION_WIDE);
     setStr(L"Publisher", L"SwiftShot");
     setStr(L"InstallLocation", installDir);
     setStr(L"DisplayIcon", exePath);
@@ -292,7 +287,7 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
     const std::wstring uninstallerPath = targetDir + L"\\" + kUninstallExeName;
 
     if (progress) progress(10, L"إغلاق أي نسخة سابقة...");
-    StopRunningSnapZero();
+    StopRunningSwiftShot();
 
     std::error_code ec;
     std::filesystem::create_directories(targetDir, ec);
@@ -335,26 +330,13 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
 
     if (progress) progress(85, L"إنشاء الاختصار...");
     TryCreateShortcut(GetStartMenuShortcutPath(), exePath, targetDir);
-    // Clean up legacy SnapZero shortcuts.
-    PWSTR progRaw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &progRaw)) && progRaw) {
-        std::filesystem::remove(std::wstring(progRaw) + L"\\" + kLegacyShortcutName, ec);
-        CoTaskMemFree(progRaw);
-    }
-    PWSTR deskRaw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskRaw)) && deskRaw) {
-        std::filesystem::remove(std::wstring(deskRaw) + L"\\" + kLegacyShortcutName, ec);
-        CoTaskMemFree(deskRaw);
-    }
 
     if (progress) progress(94, L"تسجيل البرنامج في ويندوز...");
     RegisterUninstall(targetDir, exePath, uninstallerPath, hasUninstaller);
-    RegDeleteTreeW(HKEY_CURRENT_USER, kLegacyUninstallKey);
 
     // Enable start with Windows by default (can be toggled off in Settings).
     HKEY runKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &runKey, nullptr) == ERROR_SUCCESS && runKey) {
-        RegDeleteValueW(runKey, kLegacyRunValueName);
         const std::wstring quoted = L"\"" + exePath + L"\"";
         const DWORD bytes = static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t));
         RegSetValueExW(runKey, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()), bytes);
@@ -372,7 +354,7 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     const std::wstring installDir = ResolveInstalledDir();
 
     if (progress) progress(20, L"إغلاق SwiftShot...");
-    StopRunningSnapZero();
+    StopRunningSwiftShot();
 
     if (progress) progress(45, L"حذف الاختصارات...");
     std::error_code ec;
@@ -385,22 +367,18 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     HKEY runKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &runKey) == ERROR_SUCCESS && runKey) {
         RegDeleteValueW(runKey, kRunValueName);
-        RegDeleteValueW(runKey, kLegacyRunValueName);
         RegCloseKey(runKey);
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
-    RegDeleteTreeW(HKEY_CURRENT_USER, kLegacyUninstallKey);
 
     if (progress) progress(85, L"حذف الملفات...");
     std::filesystem::remove(installDir + L"\\" + kAppExeName, ec);
-    std::filesystem::remove(installDir + L"\\" + kLegacyAppExeName, ec);
 
     // Validate installDir before passing to cmd.exe for delayed removal.
     const std::filesystem::path dirPath(installDir);
     const bool safeDir = !installDir.empty()
         && installDir.find(L'"') == std::wstring::npos
-        && (_wcsicmp(dirPath.filename().c_str(), L"SwiftShot") == 0
-            || _wcsicmp(dirPath.filename().c_str(), L"SnapZero") == 0);
+        && _wcsicmp(dirPath.filename().c_str(), L"SwiftShot") == 0;
     if (safeDir) {
         std::wstring cmdLine = L"cmd.exe /c for /l %i in (1,1,10) do (rmdir /s /q \""
             + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0)";
@@ -429,4 +407,4 @@ bool InstallEngine::LaunchInstalledApp(const std::wstring& exePath) {
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
 
-} // namespace snapzero::installer
+} // namespace swiftshot::installer

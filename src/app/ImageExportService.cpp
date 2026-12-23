@@ -11,7 +11,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace snapzero {
+namespace swiftshot {
 
 bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
     if (image.empty()) {
@@ -211,4 +211,4 @@ std::wstring ImageExportService::BuildDefaultFileName(ImageFormat format) {
     return buf;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

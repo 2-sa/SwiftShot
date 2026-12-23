@@ -2,7 +2,7 @@
 
 #include "core/Geometry.hpp"
 
-namespace snapzero {
+namespace swiftshot {
 
 enum class TaskbarEdge {
     Bottom,
@@ -39,4 +39,4 @@ public:
         int gap = 6) noexcept;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

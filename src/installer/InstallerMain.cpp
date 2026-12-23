@@ -14,12 +14,12 @@
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
-using snapzero::installer::InstallEngine;
-using snapzero::installer::InstallResult;
+using swiftshot::installer::InstallEngine;
+using swiftshot::installer::InstallResult;
 
 namespace {
 
-constexpr wchar_t kClassName[] = L"SnapZeroSetupSplash";
+constexpr wchar_t kClassName[] = L"SwiftShotSetupSplash";
 constexpr UINT kMsgProgress = WM_APP + 1;
 constexpr UINT kMsgDone = WM_APP + 2;
 

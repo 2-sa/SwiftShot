@@ -2,7 +2,7 @@
 
 #include <cstdio>
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 int HexDigit(char c) noexcept {
@@ -75,4 +75,4 @@ void UndoRedoStack::Clear() noexcept {
     _redo.clear();
 }
 
-} // namespace snapzero
+} // namespace swiftshot
