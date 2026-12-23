@@ -39,7 +39,7 @@ private:
     void RenderToolbarVertical(const IntRect& rect);
     void RenderToolbarHorizontal(const IntRect& rect);
     void RenderColorPopover();
-    void RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem& item, float offsetX, float offsetY);
+    void RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const AnnotationItem& item, float offsetX, float offsetY);
     void DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool active);
     void DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool enabled);
 
@@ -66,6 +66,7 @@ private:
     void RebuildCaptureBitmap();
     void ReleaseHeavyResources();
 
+    static LRESULT CALLBACK TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static D2D1_COLOR_F ToD2D(ColorRgba c, float alphaScale = 1.0f);
     static HCURSOR CreatePenCursor();
 
@@ -78,6 +79,7 @@ private:
 
     HWND _hwnd = nullptr;
     HWND _textEdit = nullptr;
+    WNDPROC _origTextEditProc = nullptr;
     HFONT _textEditFont = nullptr;
     HBRUSH _textEditBg = nullptr;
     HCURSOR _penCursor = nullptr;

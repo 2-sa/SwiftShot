@@ -26,6 +26,23 @@ bool TrayIconService::Create(HWND hwnd, HICON icon) {
     return _added;
 }
 
+bool TrayIconService::Recreate() {
+    if (!_hwnd || !_icon) {
+        return false;
+    }
+    _added = false;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = _hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = CallbackMessage;
+    nid.hIcon = _icon;
+    wcscpy_s(nid.szTip, L"SnapZero (Offline)");
+    _added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    return _added;
+}
+
 void TrayIconService::Destroy() {
     if (_added && _hwnd) {
         NOTIFYICONDATAW nid{};

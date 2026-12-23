@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -51,7 +52,15 @@ bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
 
     GlobalUnlock(hMem);
 
-    if (!OpenClipboard(owner)) {
+    bool opened = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (OpenClipboard(owner)) {
+            opened = true;
+            break;
+        }
+        Sleep(15);
+    }
+    if (!opened) {
         GlobalFree(hMem);
         return false;
     }
@@ -78,93 +87,115 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
         std::filesystem::create_directories(parent, ec);
     }
 
-    ComPtr<IWICImagingFactory> factory;
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory,
-        nullptr,
-        CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) {
+    const std::wstring tmpPath = filePath + L".tmp";
+    bool encodedOk = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        HRESULT hr = CoCreateInstance(
+            CLSID_WICImagingFactory,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&factory));
+        if (FAILED(hr)) {
+            return false;
+        }
+
+        ComPtr<IWICStream> stream;
+        hr = factory->CreateStream(&stream);
+        if (FAILED(hr)) return false;
+
+        hr = stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE);
+        if (FAILED(hr)) return false;
+
+        const GUID containerGuid = (format == ImageFormat::Jpg)
+            ? GUID_ContainerFormatJpeg
+            : GUID_ContainerFormatPng;
+
+        ComPtr<IWICBitmapEncoder> encoder;
+        hr = factory->CreateEncoder(containerGuid, nullptr, &encoder);
+        if (FAILED(hr)) return false;
+
+        hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> props;
+        hr = encoder->CreateNewFrame(&frame, &props);
+        if (FAILED(hr)) return false;
+
+        if (format == ImageFormat::Jpg && props) {
+            PROPBAG2 option{};
+            option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+            VARIANT varValue{};
+            VariantInit(&varValue);
+            varValue.vt = VT_R4;
+            varValue.fltVal = 0.92f;
+            if (FAILED(props->Write(1, &option, &varValue))) {
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+        }
+
+        hr = frame->Initialize(props.Get());
+        if (FAILED(hr)) return false;
+
+        hr = frame->SetSize(static_cast<UINT>(image.width), static_cast<UINT>(image.height));
+        if (FAILED(hr)) return false;
+
+        const WICPixelFormatGUID desiredFormat = (format == ImageFormat::Jpg)
+            ? GUID_WICPixelFormat24bppBGR
+            : GUID_WICPixelFormat32bppBGRA;
+        WICPixelFormatGUID actualFormat = desiredFormat;
+        hr = frame->SetPixelFormat(&actualFormat);
+        if (FAILED(hr) || !IsEqualGUID(actualFormat, desiredFormat)) {
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+
+        if (format == ImageFormat::Jpg) {
+            // Convert BGRA32 -> BGR24 explicitly for clean JPEG output with zero metadata.
+            const UINT dstStride = static_cast<UINT>(image.width) * 3;
+            std::vector<uint8_t> bgr(static_cast<size_t>(dstStride) * static_cast<size_t>(image.height));
+            for (int y = 0; y < image.height; ++y) {
+                const uint8_t* srcRow = image.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(image.stride);
+                uint8_t* dstRow = bgr.data() + static_cast<size_t>(y) * static_cast<size_t>(dstStride);
+                for (int x = 0; x < image.width; ++x) {
+                    dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
+                    dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
+                    dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+                }
+            }
+            hr = frame->WritePixels(
+                static_cast<UINT>(image.height),
+                dstStride,
+                static_cast<UINT>(bgr.size()),
+                bgr.data());
+        } else {
+            hr = frame->WritePixels(
+                static_cast<UINT>(image.height),
+                static_cast<UINT>(image.stride),
+                static_cast<UINT>(image.pixels.size()),
+                const_cast<BYTE*>(image.pixels.data()));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = frame->Commit();
+        }
+        if (SUCCEEDED(hr)) {
+            hr = encoder->Commit();
+        }
+        encodedOk = SUCCEEDED(hr);
+    }
+
+    if (!encodedOk) {
+        std::filesystem::remove(tmpPath, ec);
         return false;
     }
 
-    ComPtr<IWICStream> stream;
-    hr = factory->CreateStream(&stream);
-    if (FAILED(hr)) return false;
-
-    hr = stream->InitializeFromFilename(filePath.c_str(), GENERIC_WRITE);
-    if (FAILED(hr)) return false;
-
-    const GUID containerGuid = (format == ImageFormat::Jpg)
-        ? GUID_ContainerFormatJpeg
-        : GUID_ContainerFormatPng;
-
-    ComPtr<IWICBitmapEncoder> encoder;
-    hr = factory->CreateEncoder(containerGuid, nullptr, &encoder);
-    if (FAILED(hr)) return false;
-
-    hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-    if (FAILED(hr)) return false;
-
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> props;
-    hr = encoder->CreateNewFrame(&frame, &props);
-    if (FAILED(hr)) return false;
-
-    if (format == ImageFormat::Jpg && props) {
-        PROPBAG2 option{};
-        option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-        VARIANT varValue{};
-        VariantInit(&varValue);
-        varValue.vt = VT_R4;
-        varValue.fltVal = 0.92f;
-        props->Write(1, &option, &varValue);
+    if (!MoveFileExW(tmpPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
     }
-
-    hr = frame->Initialize(props.Get());
-    if (FAILED(hr)) return false;
-
-    hr = frame->SetSize(static_cast<UINT>(image.width), static_cast<UINT>(image.height));
-    if (FAILED(hr)) return false;
-
-    WICPixelFormatGUID targetFormat = (format == ImageFormat::Jpg)
-        ? GUID_WICPixelFormat24bppBGR
-        : GUID_WICPixelFormat32bppBGRA;
-    hr = frame->SetPixelFormat(&targetFormat);
-    if (FAILED(hr)) return false;
-
-    if (format == ImageFormat::Jpg) {
-        // Convert BGRA32 -> BGR24 explicitly for clean JPEG output with zero metadata.
-        const UINT dstStride = static_cast<UINT>(image.width) * 3;
-        std::vector<uint8_t> bgr(static_cast<size_t>(dstStride) * static_cast<size_t>(image.height));
-        for (int y = 0; y < image.height; ++y) {
-            const uint8_t* srcRow = image.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(image.stride);
-            uint8_t* dstRow = bgr.data() + static_cast<size_t>(y) * static_cast<size_t>(dstStride);
-            for (int x = 0; x < image.width; ++x) {
-                dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
-                dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
-                dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
-            }
-        }
-        hr = frame->WritePixels(
-            static_cast<UINT>(image.height),
-            dstStride,
-            static_cast<UINT>(bgr.size()),
-            bgr.data());
-    } else {
-        hr = frame->WritePixels(
-            static_cast<UINT>(image.height),
-            static_cast<UINT>(image.stride),
-            static_cast<UINT>(image.pixels.size()),
-            const_cast<BYTE*>(image.pixels.data()));
-    }
-    if (FAILED(hr)) return false;
-
-    hr = frame->Commit();
-    if (FAILED(hr)) return false;
-
-    hr = encoder->Commit();
-    return SUCCEEDED(hr);
+    return true;
 }
 
 std::wstring ImageExportService::BuildDefaultFileName(ImageFormat format) {

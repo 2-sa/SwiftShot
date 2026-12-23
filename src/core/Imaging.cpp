@@ -7,13 +7,22 @@ namespace snapzero {
 
 PixelBuffer PixelBuffer::Create(int w, int h) {
     PixelBuffer out;
-    if (w <= 0 || h <= 0) {
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) {
         return out;
+    }
+    const uint64_t pixelCount = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pixelCount > 100'000'000ULL) {
+        return out;
+    }
+    const int stride = w * 4;
+    try {
+        out.pixels.assign(static_cast<size_t>(stride) * static_cast<size_t>(h), 0);
+    } catch (...) {
+        return PixelBuffer{};
     }
     out.width = w;
     out.height = h;
-    out.stride = w * 4;
-    out.pixels.assign(static_cast<size_t>(out.stride) * static_cast<size_t>(h), 0);
+    out.stride = stride;
     return out;
 }
 

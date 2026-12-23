@@ -61,6 +61,18 @@ SNAPZERO_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService)
         }
     }
 
+    // Check CMakeLists.txt for forbidden networking link libraries.
+    const std::filesystem::path cmakePath = root / "CMakeLists.txt";
+    if (std::filesystem::exists(cmakePath)) {
+        const std::string cmakeContent = ToLowerAscii(ReadAllText(cmakePath));
+        constexpr std::array<const char*, 3> kForbiddenLibs = {"wininet", "ws2_32", "urlmon"};
+        for (const char* lib : kForbiddenLibs) {
+            if (cmakeContent.find(lib) != std::string::npos) {
+                snapzero::test::Fail(__FILE__, __LINE__, std::string("CMakeLists.txt contains forbidden lib: ") + lib);
+            }
+        }
+    }
+
     // Verify UpdateService.cpp only targets the expected GitHub Releases endpoint and checks hosts.
     const std::filesystem::path updateServicePath = srcDir / "app" / "UpdateService.cpp";
     if (std::filesystem::exists(updateServicePath)) {

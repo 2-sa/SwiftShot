@@ -79,6 +79,8 @@ public:
 private:
     std::string_view _in;
     size_t _pos = 0;
+    int _depth = 0;
+    static constexpr int kMaxJsonDepth = 32;
 
     void SkipWs() {
         while (_pos < _in.size()) {
@@ -174,7 +176,12 @@ private:
         bool hasDigit = false;
         while (_pos < _in.size() && _in[_pos] >= '0' && _in[_pos] <= '9') {
             hasDigit = true;
-            val = val * 10 + static_cast<uint64_t>(_in[_pos] - '0');
+            const uint64_t digit = static_cast<uint64_t>(_in[_pos] - '0');
+            if (val <= (UINT64_MAX - digit) / 10) {
+                val = val * 10 + digit;
+            } else {
+                val = UINT64_MAX;
+            }
             ++_pos;
         }
         if (!hasDigit) return false;
@@ -193,16 +200,18 @@ private:
     }
 
     bool ParseArray(JsonValue& out) {
+        if (++_depth > kMaxJsonDepth) return false;
         ++_pos; // '['
         out.type = JsonValue::Type::Array;
         SkipWs();
         if (_pos < _in.size() && _in[_pos] == ']') {
             ++_pos;
+            --_depth;
             return true;
         }
         while (_pos < _in.size()) {
             JsonValue elem;
-            if (!ParseValue(elem)) return false;
+            if (!ParseValue(elem)) { --_depth; return false; }
             out.arrayVal.push_back(std::move(elem));
             SkipWs();
             if (_pos < _in.size() && _in[_pos] == ',') {
@@ -211,30 +220,35 @@ private:
             }
             if (_pos < _in.size() && _in[_pos] == ']') {
                 ++_pos;
+                --_depth;
                 return true;
             }
+            --_depth;
             return false;
         }
+        --_depth;
         return false;
     }
 
     bool ParseObject(JsonValue& out) {
+        if (++_depth > kMaxJsonDepth) return false;
         ++_pos; // '{'
         out.type = JsonValue::Type::Object;
         SkipWs();
         if (_pos < _in.size() && _in[_pos] == '}') {
             ++_pos;
+            --_depth;
             return true;
         }
         while (_pos < _in.size()) {
             SkipWs();
             std::string key;
-            if (!ParseString(key)) return false;
+            if (!ParseString(key)) { --_depth; return false; }
             SkipWs();
-            if (_pos >= _in.size() || _in[_pos] != ':') return false;
+            if (_pos >= _in.size() || _in[_pos] != ':') { --_depth; return false; }
             ++_pos;
             JsonValue val;
-            if (!ParseValue(val)) return false;
+            if (!ParseValue(val)) { --_depth; return false; }
             out.objectVal.insert_or_assign(std::move(key), std::move(val));
             SkipWs();
             if (_pos < _in.size() && _in[_pos] == ',') {
@@ -243,10 +257,13 @@ private:
             }
             if (_pos < _in.size() && _in[_pos] == '}') {
                 ++_pos;
+                --_depth;
                 return true;
             }
+            --_depth;
             return false;
         }
+        --_depth;
         return false;
     }
 };

@@ -155,8 +155,16 @@ bool SettingsWindow::Show(HWND owner) {
     _dpiScale = (sysDpi > 0) ? (static_cast<float>(sysDpi) / 96.0f) : 1.0f;
     const int physW = static_cast<int>(kWinW * _dpiScale);
     const int physH = static_cast<int>(kWinH * _dpiScale);
-    const int sx = (GetSystemMetrics(SM_CXSCREEN) - physW) / 2;
-    const int sy = (GetSystemMetrics(SM_CYSCREEN) - physH) / 2;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR hMon = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(hMon, &mi);
+    const int monW = mi.rcWork.right - mi.rcWork.left;
+    const int monH = mi.rcWork.bottom - mi.rcWork.top;
+    const int sx = mi.rcWork.left + (monW - physW) / 2;
+    const int sy = mi.rcWork.top + (monH - physH) / 2;
 
     _hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
@@ -652,11 +660,14 @@ void SettingsWindow::TriggerUpdateButton() {
 void SettingsWindow::CommitSave() {
     if (_saveDirEdit) {
         const int len = GetWindowTextLengthW(_saveDirEdit);
+        std::wstring dir;
         if (len > 0) {
-            std::wstring dir(static_cast<size_t>(len), L'\0');
+            dir.resize(static_cast<size_t>(len));
             GetWindowTextW(_saveDirEdit, dir.data(), len + 1);
-            _settings.saveDirectory = std::move(dir);
         }
+        while (!dir.empty() && (dir.front() == L' ' || dir.front() == L'\t')) dir.erase(dir.begin());
+        while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'\t')) dir.pop_back();
+        _settings.saveDirectory = dir.empty() ? AppSettings::CreateDefault().saveDirectory : std::move(dir);
     }
     if (_onSaved) {
         _onSaved(_settings);

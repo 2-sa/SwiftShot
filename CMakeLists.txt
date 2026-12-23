@@ -129,6 +129,7 @@ add_executable(snapzero_tests
     tests/AnnotationsAndSettingsTests.cpp
     tests/UpdateManifestTests.cpp
     tests/PrivacyAuditTests.cpp
+    tests/StressAndHardeningTests.cpp
 )
 target_link_libraries(snapzero_tests PRIVATE snapzero_core)
 target_include_directories(snapzero_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")

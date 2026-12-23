@@ -9,6 +9,7 @@
 #include "core/Settings.hpp"
 
 #include <Windows.h>
+#include <malloc.h>
 #include <objbase.h>
 
 #include <atomic>
@@ -27,6 +28,8 @@ constexpr wchar_t kMsgClassName[] = L"SnapZeroHiddenMessageWindow";
 constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
 constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
 constexpr UINT kMsgInstallFinished = WM_APP + 22;
+constexpr UINT kMsgSyncAvailableUpdate = WM_APP + 23;
+UINT g_msgTaskbarCreated = 0;
 
 struct SharedWorkerState {
     std::mutex mtx;
@@ -58,6 +61,7 @@ std::wstring GetCurrentExePath() {
 }
 
 void TrimWorkingSet() {
+    _heapmin();
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
@@ -174,7 +178,10 @@ void OpenSettings() {
         shared->updater.CurrentVersionLabel(),
         g_app->availableUpdate,
         [shared]() {
-            return shared->updater.CheckForUpdate();
+            UpdateCheckResult res = shared->updater.CheckForUpdate();
+            auto* heapRes = new UpdateCheckResult(res);
+            PostToMain(shared, kMsgSyncAvailableUpdate, 0, reinterpret_cast<LPARAM>(heapRes), DeleteCheckResult);
+            return res;
         },
         [shared](const UpdateReleaseInfo& rel, const std::function<void(int)>& prog, std::wstring& outErr) {
             std::wstring path;
@@ -205,7 +212,24 @@ void OpenSettings() {
 }
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
+        if (g_app) {
+            g_app->tray.Recreate();
+        }
+        return 0;
+    }
+
     switch (msg) {
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wParam) {
+                PostQuitMessage(0);
+            }
+            return 0;
+        case WM_CLOSE:
+            PostQuitMessage(0);
+            return 0;
         case WM_HOTKEY:
             if (wParam == GlobalHotkeyService::HotkeyId) {
                 StartCapture();
@@ -280,6 +304,21 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             TrimWorkingSet();
             return 0;
         }
+        case kMsgSyncAvailableUpdate: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
+            if (res && g_app) {
+                if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
+                    g_app->availableUpdate = *res->release;
+                    g_app->tray.SetAvailableUpdate(Utf8ToWide(res->release->tagName));
+                } else if (res->status == UpdateCheckStatus::UpToDate) {
+                    g_app->availableUpdate.reset();
+                    g_app->tray.SetAvailableUpdate({});
+                }
+            }
+            delete res;
+            TrimWorkingSet();
+            return 0;
+        }
         case kMsgInstallFinished: {
             auto* err = reinterpret_cast<std::wstring*>(lParam);
             if (g_app) {
@@ -334,8 +373,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    // Top-level hidden window (not HWND_MESSAGE) so Explorer TaskbarCreated and WM_CLOSE broadcasts arrive.
     state.shared->hwnd = CreateWindowExW(
-        0, kMsgClassName, L"SnapZero", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+        0, kMsgClassName, L"SnapZero", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
     if (!state.shared->hwnd) {
         CoUninitialize();
         ReleaseMutex(mutex);
