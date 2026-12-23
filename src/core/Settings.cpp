@@ -1,0 +1,160 @@
+#include "core/Settings.hpp"
+
+#include <Windows.h>
+#include <ShlObj.h>
+
+#include <fstream>
+#include <sstream>
+
+namespace snapzero {
+
+std::string WideToUtf8(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), size);
+    return out;
+}
+
+namespace {
+std::wstring GetDefaultPicturesSnapZero() {
+    PWSTR rawPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &rawPath)) && rawPath != nullptr) {
+        std::wstring result = std::wstring(rawPath) + L"\\SnapZero";
+        CoTaskMemFree(rawPath);
+        return result;
+    }
+    return L"C:\\Pictures\\SnapZero";
+}
+
+std::string Trim(std::string_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' || sv[start] == '\n')) {
+        ++start;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' || sv[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+} // namespace
+
+AppSettings AppSettings::CreateDefault(std::wstring defaultSaveDirectory) {
+    AppSettings s;
+    s.hotkeyModifiers = 0;
+    s.hotkeyVirtualKey = 0x2C; // VK_SNAPSHOT
+    s.saveDirectory = defaultSaveDirectory.empty()
+        ? GetDefaultPicturesSnapZero()
+        : std::move(defaultSaveDirectory);
+    s.defaultFormat = ImageFormat::Png;
+    s.startWithWindows = false;
+    s.defaultColorHex = "#FF2D2D";
+    return s;
+}
+
+SettingsStore::SettingsStore(std::filesystem::path filePath)
+    : _filePath(std::move(filePath)) {}
+
+AppSettings SettingsStore::Load() const {
+    AppSettings settings = AppSettings::CreateDefault();
+    std::ifstream in(_filePath, std::ios::binary);
+    if (!in.is_open()) {
+        return settings;
+    }
+
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = Trim(std::string_view(line).substr(0, eq));
+        const std::string val = Trim(std::string_view(line).substr(eq + 1));
+
+        try {
+            if (key == "hotkeyModifiers") {
+                settings.hotkeyModifiers = static_cast<uint32_t>(std::stoul(val));
+            } else if (key == "hotkeyVirtualKey") {
+                const uint32_t vk = static_cast<uint32_t>(std::stoul(val));
+                if (vk != 0) {
+                    settings.hotkeyVirtualKey = vk;
+                }
+            } else if (key == "saveDirectory" && !val.empty()) {
+                settings.saveDirectory = Utf8ToWide(val);
+            } else if (key == "defaultFormat") {
+                settings.defaultFormat = (val == "JPG" || val == "jpg" || val == "1")
+                    ? ImageFormat::Jpg
+                    : ImageFormat::Png;
+            } else if (key == "startWithWindows") {
+                settings.startWithWindows = (val == "1" || val == "true");
+            } else if (key == "defaultColorHex" && !val.empty()) {
+                settings.defaultColorHex = val;
+            }
+        } catch (...) {
+            // Keep safe defaults for malformed fields.
+        }
+    }
+    return settings;
+}
+
+bool SettingsStore::Save(const AppSettings& settings) const {
+    std::error_code ec;
+    const auto parent = _filePath.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+
+    const auto tmpPath = _filePath.wstring() + L".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+        out << "hotkeyModifiers=" << settings.hotkeyModifiers << "\n";
+        out << "hotkeyVirtualKey=" << settings.hotkeyVirtualKey << "\n";
+        out << "saveDirectory=" << WideToUtf8(settings.saveDirectory) << "\n";
+        out << "defaultFormat=" << (settings.defaultFormat == ImageFormat::Jpg ? "JPG" : "PNG") << "\n";
+        out << "startWithWindows=" << (settings.startWithWindows ? "1" : "0") << "\n";
+        out << "defaultColorHex=" << settings.defaultColorHex << "\n";
+        out.flush();
+        if (!out.good()) {
+            return false;
+        }
+    }
+
+    std::filesystem::rename(tmpPath, _filePath, ec);
+    if (ec) {
+        std::filesystem::remove(_filePath, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, _filePath, ec);
+    }
+    return !ec;
+}
+
+} // namespace snapzero
