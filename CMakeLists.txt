@@ -30,8 +30,13 @@ add_compile_definitions(
 add_library(snapzero_core STATIC
     src/core/Geometry.cpp
     src/core/Imaging.cpp
+    src/core/Annotations.cpp
+    src/core/ToolbarPositioner.cpp
+    src/core/Settings.cpp
+    src/core/UpdateManifest.cpp
 )
 target_include_directories(snapzero_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(snapzero_core PUBLIC shell32 ole32)
 
 # ------------------------------------------------------------------------------
 # Unit tests (CTest)
@@ -40,6 +45,9 @@ enable_testing()
 
 add_executable(snapzero_tests
     tests/CoreGeometryAndImagingTests.cpp
+    tests/AnnotationsAndSettingsTests.cpp
+    tests/UpdateManifestTests.cpp
+    tests/PrivacyAuditTests.cpp
 )
 target_link_libraries(snapzero_tests PRIVATE snapzero_core)
 target_include_directories(snapzero_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
