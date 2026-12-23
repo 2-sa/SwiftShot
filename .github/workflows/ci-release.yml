@@ -37,11 +37,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path publish | Out-Null
           Copy-Item "build/Release/SnapZero-Setup.exe" "publish/SnapZero-Setup.exe" -Force
-          Copy-Item "build/Release/SnapZero.exe" "publish/SnapZero.exe" -Force
 
           $setupHash = (Get-FileHash -Path "publish/SnapZero-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $appHash = (Get-FileHash -Path "publish/SnapZero.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksums = "$setupHash  SnapZero-Setup.exe`n$appHash  SnapZero.exe`n"
+          $checksums = "$setupHash  SnapZero-Setup.exe`n"
           Set-Content -Path "publish/SHA256SUMS.txt" -Value $checksums -NoNewline -Encoding ascii
 
           Get-ChildItem publish | Format-Table Name, Length
@@ -59,5 +57,4 @@ jobs:
         with:
           files: |
             publish/SnapZero-Setup.exe
-            publish/SnapZero.exe
             publish/SHA256SUMS.txt
