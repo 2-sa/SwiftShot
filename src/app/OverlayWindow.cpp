@@ -453,7 +453,7 @@ void OverlayWindow::Render() {
 
         // Clip and render annotations inside selection.
         const D2D1_RECT_F selF = ToRectF(_selection);
-        _rt->PushAxisAlignedClip(selF, D2D1_ANTIALIAS_MODE_PER_PIXEL);
+        _rt->PushAxisAlignedClip(selF, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (const auto& item : _undoStack.Items()) {
             if (item.tool != ToolKind::Pixelate) {
                 RenderAnnotation(_rt.Get(), item, 0.0f, 0.0f);
