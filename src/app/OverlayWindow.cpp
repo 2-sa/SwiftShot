@@ -1,0 +1,1281 @@
+#include "app/OverlayWindow.hpp"
+
+#include "app/ImageExportService.hpp"
+#include "core/ToolbarPositioner.hpp"
+
+#include <ShObjIdl.h>
+#include <dwmapi.h>
+#include <wincodec.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+
+using Microsoft::WRL::ComPtr;
+
+namespace snapzero {
+
+namespace {
+
+constexpr wchar_t kOverlayClassName[] = L"SnapZeroOverlayWindow";
+constexpr int kBtnSize = 32;
+constexpr int kBarPad = 3;
+constexpr int kVertBarW = kBtnSize + kBarPad * 2;        // 38
+constexpr int kVertBarH = kBtnSize * 9 + kBarPad * 2 + 8; // 7 tools + color + undo
+constexpr int kHorizBarW = kBtnSize * 3 + kBarPad * 2 + 8; // Copy, Save, Close
+constexpr int kHorizBarH = kBtnSize + kBarPad * 2;        // 38
+constexpr int kHandleSize = 6;
+constexpr UINT kInlineEditId = 4001;
+
+constexpr std::array<ColorRgba, 8> kPalette = {
+    ColorRgba{0xFF, 0x2D, 0x2D, 0xFF}, // Red
+    ColorRgba{0xFF, 0x95, 0x00, 0xFF}, // Orange
+    ColorRgba{0xFF, 0xCC, 0x00, 0xFF}, // Yellow
+    ColorRgba{0x23, 0xA5, 0x5A, 0xFF}, // Green
+    ColorRgba{0x00, 0xA8, 0xFC, 0xFF}, // Cyan
+    ColorRgba{0x58, 0x65, 0xF2, 0xFF}, // Blurple
+    ColorRgba{0xFF, 0xFF, 0xFF, 0xFF}, // White
+    ColorRgba{0x11, 0x12, 0x14, 0xFF}, // Near-black
+};
+
+bool ContainsArabic(const std::wstring& s) {
+    for (wchar_t ch : s) {
+        if ((ch >= 0x0600 && ch <= 0x06FF) || (ch >= 0x0750 && ch <= 0x077F) || (ch >= 0xFB50 && ch <= 0xFEFF)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+D2D1_RECT_F ToRectF(const IntRect& r) {
+    return D2D1::RectF(
+        static_cast<float>(r.x),
+        static_cast<float>(r.y),
+        static_cast<float>(r.right()),
+        static_cast<float>(r.bottom()));
+}
+
+D2D1_COLOR_F HexColor(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(
+        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+        static_cast<float>(rgb & 0xFF) / 255.0f,
+        a);
+}
+
+void DrawRoundedFilled(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const D2D1_RECT_F& rect, float radius, D2D1_COLOR_F color) {
+    brush->SetColor(color);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush);
+}
+
+void DrawRoundedBorder(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const D2D1_RECT_F& rect, float radius, D2D1_COLOR_F color, float width = 1.0f) {
+    brush->SetColor(color);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush, width);
+}
+
+} // namespace
+
+OverlayWindow::OverlayWindow(
+    IntRect virtualBounds,
+    PixelBuffer capture,
+    AppSettings settings,
+    std::function<void()> onClosed,
+    std::function<void(const std::wstring&, const std::wstring&)> onNotify)
+    : _virtualBounds(virtualBounds)
+    , _capture(std::move(capture))
+    , _workingBuffer(_capture.DeepCopy())
+    , _settings(std::move(settings))
+    , _onClosed(std::move(onClosed))
+    , _onNotify(std::move(onNotify))
+    , _activeColor(ColorRgba::FromHex(_settings.defaultColorHex)) {
+    _penCursor = CreatePenCursor();
+}
+
+OverlayWindow::~OverlayWindow() {
+    CloseSafely();
+    if (_penCursor) {
+        DestroyCursor(_penCursor);
+        _penCursor = nullptr;
+    }
+    if (_textEditFont) {
+        DeleteObject(_textEditFont);
+        _textEditFont = nullptr;
+    }
+    if (_textEditBg) {
+        DeleteObject(_textEditBg);
+        _textEditBg = nullptr;
+    }
+}
+
+HCURSOR OverlayWindow::CreatePenCursor() {
+    // Simple crisp 32x32 diagonal pen cursor with tip at (2, 29).
+    uint8_t andMask[32 * 4]{};
+    uint8_t xorMask[32 * 4]{};
+    std::fill(std::begin(andMask), std::end(andMask), static_cast<uint8_t>(0xFF));
+
+    auto setPx = [&](int x, int y, bool white) {
+        if (x < 0 || x >= 32 || y < 0 || y >= 32) return;
+        const int byteIdx = y * 4 + (x / 8);
+        const uint8_t bit = static_cast<uint8_t>(0x80 >> (x % 8));
+        andMask[byteIdx] &= static_cast<uint8_t>(~bit);
+        if (white) {
+            xorMask[byteIdx] |= bit;
+        } else {
+            xorMask[byteIdx] &= static_cast<uint8_t>(~bit);
+        }
+    };
+
+    // Diagonal shaft from (2,29) to (18,13).
+    for (int i = 0; i <= 15; ++i) {
+        const int x = 2 + i;
+        const int y = 29 - i;
+        setPx(x, y, true);
+        setPx(x + 1, y, false);
+        setPx(x, y - 1, false);
+        setPx(x + 1, y - 1, true);
+        setPx(x + 2, y - 1, false);
+        setPx(x, y - 2, false);
+    }
+    // Tip pixel.
+    setPx(1, 30, false);
+    setPx(2, 29, true);
+
+    return CreateCursor(GetModuleHandleW(nullptr), 1, 30, 32, 32, andMask, xorMask);
+}
+
+D2D1_COLOR_F OverlayWindow::ToD2D(ColorRgba c, float alphaScale) {
+    return D2D1::ColorF(
+        static_cast<float>(c.r) / 255.0f,
+        static_cast<float>(c.g) / 255.0f,
+        static_cast<float>(c.b) / 255.0f,
+        (static_cast<float>(c.a) / 255.0f) * alphaScale);
+}
+
+bool OverlayWindow::Show() {
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = WindowProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+        wc.lpszClassName = kOverlayClassName;
+        if (!RegisterClassExW(&wc)) {
+            return false;
+        }
+        registered = true;
+    }
+
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, _d2dFactory.GetAddressOf()))) {
+        return false;
+    }
+    if (FAILED(DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(_dwriteFactory.GetAddressOf())))) {
+        return false;
+    }
+
+    const float dashes[] = {4.0f, 3.0f};
+    _d2dFactory->CreateStrokeStyle(
+        D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+            D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM),
+        dashes, 2, &_dashedStroke);
+
+    _d2dFactory->CreateStrokeStyle(
+        D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND),
+        nullptr, 0, &_roundStroke);
+
+    _dwriteFactory->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-us", &_badgeFormat);
+
+    _dwriteFactory->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 18.0f, L"ar-SA", &_annotationTextFormat);
+
+    _hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kOverlayClassName,
+        L"SnapZero Overlay",
+        WS_POPUP | WS_VISIBLE,
+        _virtualBounds.x,
+        _virtualBounds.y,
+        _virtualBounds.width,
+        _virtualBounds.height,
+        nullptr,
+        nullptr,
+        hInst,
+        this);
+
+    if (!_hwnd) {
+        return false;
+    }
+
+    SetWindowPos(
+        _hwnd, HWND_TOPMOST,
+        _virtualBounds.x, _virtualBounds.y, _virtualBounds.width, _virtualBounds.height,
+        SWP_SHOWWINDOW);
+    SetForegroundWindow(_hwnd);
+    SetFocus(_hwnd);
+    InvalidateRect(_hwnd, nullptr, FALSE);
+    return true;
+}
+
+void OverlayWindow::CloseSafely() {
+    if (_closing || !_hwnd) {
+        return;
+    }
+    _closing = true;
+    CancelInlineText();
+    HWND h = _hwnd;
+    DestroyWindow(h);
+}
+
+bool OverlayWindow::CreateDeviceResources() {
+    if (_rt) {
+        return true;
+    }
+    if (!_hwnd || !_d2dFactory) {
+        return false;
+    }
+    RECT rc{};
+    GetClientRect(_hwnd, &rc);
+    const D2D1_SIZE_U size = D2D1::SizeU(
+        static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left)),
+        static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)));
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+
+    HRESULT hr = _d2dFactory->CreateHwndRenderTarget(
+        props,
+        D2D1::HwndRenderTargetProperties(_hwnd, size),
+        &_rt);
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    _rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &_brush);
+    RebuildCaptureBitmap();
+    return true;
+}
+
+void OverlayWindow::RebuildCaptureBitmap() {
+    _captureBitmap.Reset();
+    if (!_rt || _workingBuffer.empty()) {
+        return;
+    }
+    D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+    _rt->CreateBitmap(
+        D2D1::SizeU(static_cast<UINT32>(_workingBuffer.width), static_cast<UINT32>(_workingBuffer.height)),
+        _workingBuffer.pixels.data(),
+        static_cast<UINT32>(_workingBuffer.stride),
+        bmpProps,
+        &_captureBitmap);
+}
+
+void OverlayWindow::DiscardDeviceResources() {
+    _captureBitmap.Reset();
+    _brush.Reset();
+    _rt.Reset();
+}
+
+void OverlayWindow::ReleaseHeavyResources() {
+    DiscardDeviceResources();
+    _dashedStroke.Reset();
+    _roundStroke.Reset();
+    _badgeFormat.Reset();
+    _annotationTextFormat.Reset();
+    _dwriteFactory.Reset();
+    _d2dFactory.Reset();
+    _workingBuffer.Clear();
+    _capture.Clear();
+    _undoStack.Clear();
+}
+
+LRESULT CALLBACK OverlayWindow::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    OverlayWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<OverlayWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->_hwnd = hwnd;
+    } else {
+        self = reinterpret_cast<OverlayWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->HandleMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(_hwnd, &ps);
+            Render();
+            EndPaint(_hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_DPICHANGED: {
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                SetWindowPos(
+                    _hwnd, HWND_TOPMOST,
+                    _virtualBounds.x, _virtualBounds.y, _virtualBounds.width, _virtualBounds.height,
+                    SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+            OnLButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_MOUSEMOVE:
+            OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_LBUTTONUP:
+            OnLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (_colorPopoverOpen) {
+                _colorPopoverOpen = false;
+                InvalidateRect(_hwnd, nullptr, FALSE);
+            } else {
+                CloseSafely();
+            }
+            return 0;
+        case WM_KEYDOWN:
+            OnKeyDown(wParam);
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(_hwnd, &pt);
+                UpdateCursor(pt.x, pt.y);
+                return TRUE;
+            }
+            break;
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, RGB(_activeColor.r, _activeColor.g, _activeColor.b));
+            SetBkColor(hdc, RGB(0x1E, 0x1F, 0x22));
+            if (!_textEditBg) {
+                _textEditBg = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+            }
+            return reinterpret_cast<LRESULT>(_textEditBg);
+        }
+        case WM_NCDESTROY: {
+            _hwnd = nullptr;
+            ReleaseHeavyResources();
+            auto cb = std::move(_onClosed);
+            if (cb) {
+                cb();
+            }
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(_hwnd, msg, wParam, lParam);
+}
+
+void OverlayWindow::UpdateToolbarRects() {
+    if (!_hasSelection || _selection.empty()) {
+        _verticalBarRect = IntRect{};
+        _horizontalBarRect = IntRect{};
+        _colorPopoverRect = IntRect{};
+        return;
+    }
+
+    const IntRect screenLocal{0, 0, _virtualBounds.width, _virtualBounds.height};
+    const auto layout = ToolbarPositioner::Compute(
+        _selection, screenLocal, kHorizBarW, kHorizBarH, kVertBarW, kVertBarH);
+    _horizontalBarRect = layout.horizontalRect;
+    _verticalBarRect = layout.verticalRect;
+
+    const int popW = 4 * 26 + 10;
+    const int popH = 2 * 26 + 10;
+    int px = _verticalBarRect.x - popW - 6;
+    if (px < 6) {
+        px = _verticalBarRect.right() + 6;
+    }
+    int py = _verticalBarRect.y + kBarPad + 7 * kBtnSize - 8;
+    py = std::clamp(py, 6, std::max(6, _virtualBounds.height - popH - 6));
+    _colorPopoverRect = IntRect{px, py, popW, popH};
+}
+
+void OverlayWindow::Render() {
+    if (!CreateDeviceResources()) {
+        return;
+    }
+
+    _rt->BeginDraw();
+    _rt->Clear(D2D1::ColorF(0, 0, 0, 1));
+
+    const float fullW = static_cast<float>(_virtualBounds.width);
+    const float fullH = static_cast<float>(_virtualBounds.height);
+
+    if (_captureBitmap) {
+        _rt->DrawBitmap(_captureBitmap.Get(), D2D1::RectF(0, 0, fullW, fullH));
+    }
+
+    // Dim outside selection.
+    const D2D1_COLOR_F scrim = D2D1::ColorF(0, 0, 0, 0.45f);
+    _brush->SetColor(scrim);
+    if (!_hasSelection || _selection.empty()) {
+        _rt->FillRectangle(D2D1::RectF(0, 0, fullW, fullH), _brush.Get());
+    } else {
+        const float sx1 = static_cast<float>(_selection.x);
+        const float sy1 = static_cast<float>(_selection.y);
+        const float sx2 = static_cast<float>(_selection.right());
+        const float sy2 = static_cast<float>(_selection.bottom());
+        _rt->FillRectangle(D2D1::RectF(0, 0, fullW, sy1), _brush.Get());
+        _rt->FillRectangle(D2D1::RectF(0, sy2, fullW, fullH), _brush.Get());
+        _rt->FillRectangle(D2D1::RectF(0, sy1, sx1, sy2), _brush.Get());
+        _rt->FillRectangle(D2D1::RectF(sx2, sy1, fullW, sy2), _brush.Get());
+
+        // Clip and render annotations inside selection.
+        const D2D1_RECT_F selF = ToRectF(_selection);
+        _rt->PushAxisAlignedClip(selF, D2D1_ANTIALIAS_MODE_PER_PIXEL);
+        for (const auto& item : _undoStack.Items()) {
+            if (item.tool != ToolKind::Pixelate) {
+                RenderAnnotation(_rt.Get(), item, 0.0f, 0.0f);
+            }
+        }
+        if (_activeItem) {
+            if (_activeItem->tool == ToolKind::Pixelate) {
+                const IntRect pr = IntRect::FromPoints(
+                    static_cast<int>(_activeItem->start.x),
+                    static_cast<int>(_activeItem->start.y),
+                    static_cast<int>(_activeItem->end.x),
+                    static_cast<int>(_activeItem->end.y));
+                _brush->SetColor(D2D1::ColorF(0x58 / 255.0f, 0x65 / 255.0f, 0xF2 / 255.0f, 0.25f));
+                _rt->FillRectangle(ToRectF(pr), _brush.Get());
+                _brush->SetColor(HexColor(0x5865F2, 0.9f));
+                _rt->DrawRectangle(ToRectF(pr), _brush.Get(), 1.5f, _dashedStroke.Get());
+            } else {
+                RenderAnnotation(_rt.Get(), *_activeItem, 0.0f, 0.0f);
+            }
+        }
+        _rt->PopAxisAlignedClip();
+
+        // Dashed selection border.
+        _brush->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+        _rt->DrawRectangle(selF, _brush.Get(), 1.2f, _dashedStroke.Get());
+
+        // 8 resize handles.
+        const float mx = (sx1 + sx2) * 0.5f;
+        const float my = (sy1 + sy2) * 0.5f;
+        const std::array<D2D1_POINT_2F, 8> handles = {{
+            {sx1, sy1}, {mx, sy1}, {sx2, sy1},
+            {sx2, my},
+            {sx2, sy2}, {mx, sy2}, {sx1, sy2},
+            {sx1, my},
+        }};
+        const float half = static_cast<float>(kHandleSize) * 0.5f;
+        for (const auto& h : handles) {
+            const D2D1_RECT_F hr = D2D1::RectF(h.x - half, h.y - half, h.x + half, h.y + half);
+            _brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            _rt->FillRectangle(hr, _brush.Get());
+            _brush->SetColor(HexColor(0x1E1F22, 1.0f));
+            _rt->DrawRectangle(hr, _brush.Get(), 1.0f);
+        }
+
+        // Dimension badge.
+        wchar_t dimBuf[48]{};
+        std::swprintf(dimBuf, 48, L"%d × %d", _selection.width, _selection.height);
+        const float badgeW = 78.0f;
+        const float badgeH = 22.0f;
+        float bx = sx1;
+        float by = sy1 - badgeH - 5.0f;
+        if (by < 4.0f) by = sy1 + 5.0f;
+        const D2D1_RECT_F badgeRect = D2D1::RectF(bx, by, bx + badgeW, by + badgeH);
+        DrawRoundedFilled(_rt.Get(), _brush.Get(), badgeRect, 5.0f, HexColor(0x1E1F22, 0.9f));
+        _brush->SetColor(HexColor(0xF2F3F5));
+        if (_badgeFormat) {
+            _badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            _badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            _rt->DrawTextW(dimBuf, static_cast<UINT32>(wcslen(dimBuf)), _badgeFormat.Get(), badgeRect, _brush.Get());
+        }
+
+        // Toolbars (when not actively dragging the selection rectangle).
+        if (!_isSelecting && !_verticalBarRect.empty() && !_horizontalBarRect.empty()) {
+            RenderToolbarVertical(_verticalBarRect);
+            RenderToolbarHorizontal(_horizontalBarRect);
+            if (_colorPopoverOpen) {
+                RenderColorPopover();
+            }
+        }
+    }
+
+    const HRESULT hr = _rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+    }
+}
+
+void OverlayWindow::RenderToolbarVertical(const IntRect& rect) {
+    const D2D1_RECT_F bar = ToRectF(rect);
+    DrawRoundedFilled(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x1E1F22, 0.95f));
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x313338, 1.0f), 1.0f);
+
+    // 7 tools (0..6), separator, Color (7), Undo (8) BELOW Color.
+    for (int i = 0; i < 9; ++i) {
+        float y = static_cast<float>(rect.y + kBarPad + i * kBtnSize);
+        if (i >= 7) {
+            y += 8.0f;
+        }
+        const D2D1_RECT_F btn = D2D1::RectF(
+            static_cast<float>(rect.x + kBarPad),
+            y,
+            static_cast<float>(rect.x + kBarPad + kBtnSize),
+            y + static_cast<float>(kBtnSize));
+
+        if (i == 7) {
+            // Separator above color button.
+            _brush->SetColor(HexColor(0x313338));
+            _rt->DrawLine(
+                D2D1::Point2F(btn.left + 5, btn.top - 4),
+                D2D1::Point2F(btn.right - 5, btn.top - 4),
+                _brush.Get(), 1.0f);
+        }
+
+        const bool isActive = (i < 7 && _activeTool.has_value() && static_cast<int>(*_activeTool) == i);
+        const bool isHover = (_hoverVIndex == i);
+        if (isActive) {
+            DrawRoundedFilled(_rt.Get(), _brush.Get(), D2D1::RectF(btn.left + 2, btn.top + 2, btn.right - 2, btn.bottom - 2), 6.0f, HexColor(0x5865F2, 0.30f));
+        } else if (isHover) {
+            DrawRoundedFilled(_rt.Get(), _brush.Get(), D2D1::RectF(btn.left + 2, btn.top + 2, btn.right - 2, btn.bottom - 2), 6.0f, HexColor(0x35373C, 1.0f));
+        }
+
+        if (i < 7) {
+            DrawToolGlyph(_rt.Get(), i, btn, isActive);
+        } else if (i == 7) {
+            // Color swatch.
+            const D2D1_RECT_F swatch = D2D1::RectF(btn.left + 8, btn.top + 8, btn.right - 8, btn.bottom - 8);
+            DrawRoundedFilled(_rt.Get(), _brush.Get(), swatch, 3.0f, ToD2D(_activeColor));
+            DrawRoundedBorder(_rt.Get(), _brush.Get(), swatch, 3.0f, HexColor(0xF2F3F5), 1.4f);
+        } else {
+            // Undo button (index 8, directly BELOW color swatch).
+            DrawActionGlyph(_rt.Get(), 3, btn, _undoStack.CanUndo());
+        }
+    }
+}
+
+void OverlayWindow::RenderToolbarHorizontal(const IntRect& rect) {
+    const D2D1_RECT_F bar = ToRectF(rect);
+    DrawRoundedFilled(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x1E1F22, 0.95f));
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x313338, 1.0f), 1.0f);
+
+    // 0: Copy, 1: Save, separator, 2: Close
+    for (int i = 0; i < 3; ++i) {
+        float x = static_cast<float>(rect.x + kBarPad + i * kBtnSize);
+        if (i == 2) {
+            x += 8.0f;
+            _brush->SetColor(HexColor(0x313338));
+            _rt->DrawLine(
+                D2D1::Point2F(x - 4, static_cast<float>(rect.y + 7)),
+                D2D1::Point2F(x - 4, static_cast<float>(rect.bottom() - 7)),
+                _brush.Get(), 1.0f);
+        }
+        const D2D1_RECT_F btn = D2D1::RectF(
+            x,
+            static_cast<float>(rect.y + kBarPad),
+            x + static_cast<float>(kBtnSize),
+            static_cast<float>(rect.y + kBarPad + kBtnSize));
+        if (_hoverHIndex == i) {
+            DrawRoundedFilled(_rt.Get(), _brush.Get(), D2D1::RectF(btn.left + 2, btn.top + 2, btn.right - 2, btn.bottom - 2), 6.0f,
+                i == 2 ? HexColor(0xDA373C, 0.25f) : HexColor(0x35373C, 1.0f));
+        }
+        DrawActionGlyph(_rt.Get(), i, btn, true);
+    }
+}
+
+void OverlayWindow::RenderColorPopover() {
+    const D2D1_RECT_F pop = ToRectF(_colorPopoverRect);
+    DrawRoundedFilled(_rt.Get(), _brush.Get(), pop, 8.0f, HexColor(0x1E1F22, 0.98f));
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), pop, 8.0f, HexColor(0x313338), 1.0f);
+
+    for (size_t i = 0; i < kPalette.size(); ++i) {
+        const int col = static_cast<int>(i % 4);
+        const int row = static_cast<int>(i / 4);
+        const float x = static_cast<float>(_colorPopoverRect.x + 5 + col * 26);
+        const float y = static_cast<float>(_colorPopoverRect.y + 5 + row * 26);
+        const D2D1_RECT_F sw = D2D1::RectF(x + 3, y + 3, x + 23, y + 23);
+        DrawRoundedFilled(_rt.Get(), _brush.Get(), sw, 4.0f, ToD2D(kPalette[i]));
+        if (kPalette[i] == _activeColor || _hoverColorIndex == static_cast<int>(i)) {
+            DrawRoundedBorder(_rt.Get(), _brush.Get(), sw, 4.0f, HexColor(0xF2F3F5), 1.6f);
+        }
+    }
+}
+
+void OverlayWindow::DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& b, bool active) {
+    const float cx = (b.left + b.right) * 0.5f;
+    const float cy = (b.top + b.bottom) * 0.5f;
+    _brush->SetColor(active ? HexColor(0xFFFFFF) : HexColor(0xDBDEE1));
+    switch (index) {
+        case 0: // Pen
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 5, cy - 5), _brush.Get(), 2.0f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx - 7, cy + 7), _brush.Get(), 1.5f);
+            break;
+        case 1: // Line
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.8f, _roundStroke.Get());
+            break;
+        case 2: // Arrow
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.8f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 1, cy - 6), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.8f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 6, cy - 1), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.8f, _roundStroke.Get());
+            break;
+        case 3: // Rectangle
+            rt->DrawRectangle(D2D1::RectF(cx - 6, cy - 5, cx + 6, cy + 5), _brush.Get(), 1.8f);
+            break;
+        case 4: // Highlighter
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 4), D2D1::Point2F(cx + 6, cy - 4), _brush.Get(), 5.0f, _roundStroke.Get());
+            break;
+        case 5: // Text
+            rt->DrawLine(D2D1::Point2F(cx - 5, cy - 6), D2D1::Point2F(cx + 5, cy - 6), _brush.Get(), 1.8f);
+            rt->DrawLine(D2D1::Point2F(cx, cy - 6), D2D1::Point2F(cx, cy + 6), _brush.Get(), 1.8f);
+            rt->DrawLine(D2D1::Point2F(cx - 3, cy + 6), D2D1::Point2F(cx + 3, cy + 6), _brush.Get(), 1.4f);
+            break;
+        case 6: // Pixelate (checkerboard)
+            rt->FillRectangle(D2D1::RectF(cx - 6, cy - 6, cx - 2, cy - 2), _brush.Get());
+            rt->FillRectangle(D2D1::RectF(cx + 2, cy - 6, cx + 6, cy - 2), _brush.Get());
+            rt->FillRectangle(D2D1::RectF(cx - 2, cy - 2, cx + 2, cy + 2), _brush.Get());
+            rt->FillRectangle(D2D1::RectF(cx - 6, cy + 2, cx - 2, cy + 6), _brush.Get());
+            rt->FillRectangle(D2D1::RectF(cx + 2, cy + 2, cx + 6, cy + 6), _brush.Get());
+            break;
+        default:
+            break;
+    }
+}
+
+void OverlayWindow::DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& b, bool enabled) {
+    const float cx = (b.left + b.right) * 0.5f;
+    const float cy = (b.top + b.bottom) * 0.5f;
+    if (index == 2) {
+        _brush->SetColor(HexColor(0xF23F43)); // Close X
+    } else {
+        _brush->SetColor(enabled ? HexColor(0xDBDEE1) : HexColor(0x6D6F78));
+    }
+
+    switch (index) {
+        case 0: // Copy
+            rt->DrawRectangle(D2D1::RectF(cx - 6, cy - 3, cx + 2, cy + 6), _brush.Get(), 1.6f);
+            rt->DrawRectangle(D2D1::RectF(cx - 2, cy - 6, cx + 6, cy + 2), _brush.Get(), 1.6f);
+            break;
+        case 1: // Save
+            rt->DrawRectangle(D2D1::RectF(cx - 6, cy - 6, cx + 6, cy + 6), _brush.Get(), 1.6f);
+            rt->DrawRectangle(D2D1::RectF(cx - 3, cy - 6, cx + 3, cy - 2), _brush.Get(), 1.4f);
+            rt->DrawRectangle(D2D1::RectF(cx - 3, cy + 1, cx + 3, cy + 6), _brush.Get(), 1.4f);
+            break;
+        case 2: // Close
+            rt->DrawLine(D2D1::Point2F(cx - 5, cy - 5), D2D1::Point2F(cx + 5, cy + 5), _brush.Get(), 1.8f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 5, cy - 5), D2D1::Point2F(cx - 5, cy + 5), _brush.Get(), 1.8f, _roundStroke.Get());
+            break;
+        case 3: // Undo
+            rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx - 1, cy - 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx - 1, cy + 2), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx + 4, cy - 2), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 4, cy - 2), D2D1::Point2F(cx + 4, cy + 5), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 4, cy + 5), D2D1::Point2F(cx - 2, cy + 5), _brush.Get(), 1.7f, _roundStroke.Get());
+            break;
+        default:
+            break;
+    }
+}
+
+void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem& item, float offsetX, float offsetY) {
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(ToD2D(item.color), &brush))) {
+        return;
+    }
+
+    auto pt = [&](PointF p) { return D2D1::Point2F(p.x - offsetX, p.y - offsetY); };
+
+    switch (item.tool) {
+        case ToolKind::Pen:
+            for (size_t i = 1; i < item.points.size(); ++i) {
+                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush.Get(), item.strokeWidth, _roundStroke.Get());
+            }
+            break;
+        case ToolKind::Highlighter:
+            brush->SetOpacity(0.35f);
+            for (size_t i = 1; i < item.points.size(); ++i) {
+                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush.Get(), item.strokeWidth * 4.5f, _roundStroke.Get());
+            }
+            break;
+        case ToolKind::Line:
+            rt->DrawLine(pt(item.start), pt(item.end), brush.Get(), item.strokeWidth, _roundStroke.Get());
+            break;
+        case ToolKind::Arrow: {
+            const auto p1 = pt(item.start);
+            const auto p2 = pt(item.end);
+            rt->DrawLine(p1, p2, brush.Get(), item.strokeWidth, _roundStroke.Get());
+            const float dx = p2.x - p1.x;
+            const float dy = p2.y - p1.y;
+            const float angle = std::atan2(dy, dx);
+            const float headLen = 14.0f;
+            const float spread = 0.45f;
+            rt->DrawLine(
+                p2,
+                D2D1::Point2F(p2.x - headLen * std::cos(angle - spread), p2.y - headLen * std::sin(angle - spread)),
+                brush.Get(), item.strokeWidth, _roundStroke.Get());
+            rt->DrawLine(
+                p2,
+                D2D1::Point2F(p2.x - headLen * std::cos(angle + spread), p2.y - headLen * std::sin(angle + spread)),
+                brush.Get(), item.strokeWidth, _roundStroke.Get());
+            break;
+        }
+        case ToolKind::Rectangle: {
+            const float l = std::min(item.start.x, item.end.x) - offsetX;
+            const float t = std::min(item.start.y, item.end.y) - offsetY;
+            const float r = std::max(item.start.x, item.end.x) - offsetX;
+            const float b = std::max(item.start.y, item.end.y) - offsetY;
+            rt->DrawRectangle(D2D1::RectF(l, t, r, b), brush.Get(), item.strokeWidth);
+            break;
+        }
+        case ToolKind::Text: {
+            if (!item.text.empty() && _annotationTextFormat) {
+                const bool rtl = ContainsArabic(item.text);
+                _annotationTextFormat->SetReadingDirection(
+                    rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+                _annotationTextFormat->SetTextAlignment(
+                    rtl ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+                const auto origin = pt(item.start);
+                const D2D1_RECT_F box = rtl
+                    ? D2D1::RectF(origin.x - 500.0f, origin.y, origin.x + 8.0f, origin.y + 300.0f)
+                    : D2D1::RectF(origin.x, origin.y, origin.x + 500.0f, origin.y + 300.0f);
+                rt->DrawTextW(
+                    item.text.c_str(),
+                    static_cast<UINT32>(item.text.size()),
+                    _annotationTextFormat.Get(),
+                    box,
+                    brush.Get());
+            }
+            break;
+        }
+        case ToolKind::Pixelate:
+            break;
+    }
+}
+
+bool OverlayWindow::HitTestVerticalBar(int x, int y, int& outIndex) const {
+    if (!_verticalBarRect.Contains(x, y)) return false;
+    for (int i = 0; i < 9; ++i) {
+        int by = _verticalBarRect.y + kBarPad + i * kBtnSize;
+        if (i >= 7) by += 8;
+        if (y >= by && y < by + kBtnSize) {
+            outIndex = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool OverlayWindow::HitTestHorizontalBar(int x, int y, int& outIndex) const {
+    if (!_horizontalBarRect.Contains(x, y)) return false;
+    for (int i = 0; i < 3; ++i) {
+        int bx = _horizontalBarRect.x + kBarPad + i * kBtnSize;
+        if (i == 2) bx += 8;
+        if (x >= bx && x < bx + kBtnSize) {
+            outIndex = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool OverlayWindow::HitTestColorPopover(int x, int y, int& outIndex) const {
+    if (!_colorPopoverOpen || !_colorPopoverRect.Contains(x, y)) return false;
+    const int col = (x - (_colorPopoverRect.x + 5)) / 26;
+    const int row = (y - (_colorPopoverRect.y + 5)) / 26;
+    if (col < 0 || col >= 4 || row < 0 || row >= 2) return false;
+    outIndex = row * 4 + col;
+    return outIndex >= 0 && outIndex < static_cast<int>(kPalette.size());
+}
+
+int OverlayWindow::HitTestResizeHandle(int x, int y) const {
+    if (!_hasSelection || _selection.empty()) return -1;
+    const int mx = (_selection.x + _selection.right()) / 2;
+    const int my = (_selection.y + _selection.bottom()) / 2;
+    const std::array<POINT, 8> handles = {{
+        {_selection.x, _selection.y}, {mx, _selection.y}, {_selection.right(), _selection.y},
+        {_selection.right(), my},
+        {_selection.right(), _selection.bottom()}, {mx, _selection.bottom()}, {_selection.x, _selection.bottom()},
+        {_selection.x, my},
+    }};
+    for (int i = 0; i < 8; ++i) {
+        if (std::abs(x - handles[static_cast<size_t>(i)].x) <= 7 &&
+            std::abs(y - handles[static_cast<size_t>(i)].y) <= 7) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void OverlayWindow::BeginInlineText(int x, int y) {
+    CommitInlineText();
+    _inlineTextPos = POINT{x, y};
+    if (!_textEditFont) {
+        _textEditFont = CreateFontW(
+            -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    }
+    _textEdit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        x, y, 220, 30,
+        _hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kInlineEditId)),
+        GetModuleHandleW(nullptr), nullptr);
+    if (_textEdit) {
+        SendMessageW(_textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(_textEditFont), TRUE);
+        SetFocus(_textEdit);
+    }
+}
+
+void OverlayWindow::CommitInlineText() {
+    if (!_textEdit) return;
+    const int len = GetWindowTextLengthW(_textEdit);
+    if (len > 0) {
+        std::wstring text(static_cast<size_t>(len), L'\0');
+        GetWindowTextW(_textEdit, text.data(), len + 1);
+        AnnotationItem item;
+        item.tool = ToolKind::Text;
+        item.color = _activeColor;
+        item.start = PointF{static_cast<float>(_inlineTextPos.x), static_cast<float>(_inlineTextPos.y)};
+        item.text = std::move(text);
+        _undoStack.Push(std::move(item));
+    }
+    DestroyWindow(_textEdit);
+    _textEdit = nullptr;
+    SetFocus(_hwnd);
+    InvalidateRect(_hwnd, nullptr, FALSE);
+}
+
+void OverlayWindow::CancelInlineText() {
+    if (!_textEdit) return;
+    DestroyWindow(_textEdit);
+    _textEdit = nullptr;
+}
+
+void OverlayWindow::OnLButtonDown(int x, int y) {
+    SetFocus(_hwnd);
+    _dragStart = POINT{x, y};
+    _lastMouse = POINT{x, y};
+
+    int idx = -1;
+    if (_colorPopoverOpen && HitTestColorPopover(x, y, idx)) {
+        _activeColor = kPalette[static_cast<size_t>(idx)];
+        _colorPopoverOpen = false;
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (_colorPopoverOpen) {
+        _colorPopoverOpen = false;
+    }
+
+    if (_hasSelection && HitTestVerticalBar(x, y, idx)) {
+        CommitInlineText();
+        if (idx < 7) {
+            const auto clicked = static_cast<ToolKind>(idx);
+            if (_activeTool == clicked) {
+                _activeTool.reset();
+            } else {
+                _activeTool = clicked;
+            }
+        } else if (idx == 7) {
+            _colorPopoverOpen = !_colorPopoverOpen;
+        } else if (idx == 8) {
+            ExecuteUndo();
+        }
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_hasSelection && HitTestHorizontalBar(x, y, idx)) {
+        CommitInlineText();
+        if (idx == 0) ExecuteCopy();
+        else if (idx == 1) ExecuteSave();
+        else if (idx == 2) CloseSafely();
+        return;
+    }
+
+    if (_textEdit) {
+        CommitInlineText();
+    }
+
+    if (!_hasSelection) {
+        _isSelecting = true;
+        _selection = IntRect{x, y, 0, 0};
+        SetCapture(_hwnd);
+        return;
+    }
+
+    if (_activeTool.has_value() && _selection.Contains(x, y)) {
+        if (*_activeTool == ToolKind::Text) {
+            BeginInlineText(x, y);
+            return;
+        }
+        _isDrawing = true;
+        AnnotationItem item;
+        item.tool = *_activeTool;
+        item.color = _activeColor;
+        item.strokeWidth = 3.0f;
+        item.start = PointF{static_cast<float>(x), static_cast<float>(y)};
+        item.end = item.start;
+        if (item.tool == ToolKind::Pen || item.tool == ToolKind::Highlighter) {
+            item.points.push_back(item.start);
+        }
+        _activeItem = std::move(item);
+        SetCapture(_hwnd);
+        return;
+    }
+
+    const int handle = HitTestResizeHandle(x, y);
+    if (handle >= 0) {
+        _activeResizeHandle = handle;
+        _dragInitialSelection = _selection;
+        SetCapture(_hwnd);
+        return;
+    }
+
+    if (_selection.Contains(x, y)) {
+        _isMovingSelection = true;
+        _dragInitialSelection = _selection;
+        SetCapture(_hwnd);
+        return;
+    }
+
+    // Start a fresh selection if clicking outside.
+    _isSelecting = true;
+    _undoStack.Clear();
+    _workingBuffer = _capture.DeepCopy();
+    RebuildCaptureBitmap();
+    _selection = IntRect{x, y, 0, 0};
+    SetCapture(_hwnd);
+}
+
+void OverlayWindow::OnMouseMove(int x, int y) {
+    _lastMouse = POINT{x, y};
+
+    if (_isSelecting) {
+        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, x, y);
+        _hasSelection = !_selection.empty();
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_activeResizeHandle >= 0) {
+        int l = _dragInitialSelection.x;
+        int t = _dragInitialSelection.y;
+        int r = _dragInitialSelection.right();
+        int b = _dragInitialSelection.bottom();
+        switch (_activeResizeHandle) {
+            case 0: l = x; t = y; break;
+            case 1: t = y; break;
+            case 2: r = x; t = y; break;
+            case 3: r = x; break;
+            case 4: r = x; b = y; break;
+            case 5: b = y; break;
+            case 6: l = x; b = y; break;
+            case 7: l = x; break;
+            default: break;
+        }
+        _selection = IntRect::FromPoints(l, t, r, b);
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_isMovingSelection) {
+        const int dx = x - _dragStart.x;
+        const int dy = y - _dragStart.y;
+        int nx = std::clamp(_dragInitialSelection.x + dx, 0, std::max(0, _virtualBounds.width - _dragInitialSelection.width));
+        int ny = std::clamp(_dragInitialSelection.y + dy, 0, std::max(0, _virtualBounds.height - _dragInitialSelection.height));
+        _selection.x = nx;
+        _selection.y = ny;
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_isDrawing && _activeItem) {
+        const PointF p{static_cast<float>(x), static_cast<float>(y)};
+        _activeItem->end = p;
+        if (_activeItem->tool == ToolKind::Pen || _activeItem->tool == ToolKind::Highlighter) {
+            _activeItem->points.push_back(p);
+        }
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    // Hover states.
+    int newV = -1, newH = -1, newC = -1;
+    HitTestVerticalBar(x, y, newV);
+    HitTestHorizontalBar(x, y, newH);
+    HitTestColorPopover(x, y, newC);
+    if (newV != _hoverVIndex || newH != _hoverHIndex || newC != _hoverColorIndex) {
+        _hoverVIndex = newV;
+        _hoverHIndex = newH;
+        _hoverColorIndex = newC;
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::OnLButtonUp(int x, int y) {
+    (void)x;
+    (void)y;
+    if (GetCapture() == _hwnd) {
+        ReleaseCapture();
+    }
+
+    if (_isSelecting) {
+        _isSelecting = false;
+        _hasSelection = (_selection.width >= 4 && _selection.height >= 4);
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_activeResizeHandle >= 0) {
+        _activeResizeHandle = -1;
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_isMovingSelection) {
+        _isMovingSelection = false;
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (_isDrawing && _activeItem) {
+        _isDrawing = false;
+        if (_activeItem->tool == ToolKind::Pixelate) {
+            const IntRect region = IntRect::FromPoints(
+                static_cast<int>(_activeItem->start.x),
+                static_cast<int>(_activeItem->start.y),
+                static_cast<int>(_activeItem->end.x),
+                static_cast<int>(_activeItem->end.y)).Intersect(_selection);
+            if (!region.empty()) {
+                PixelateFilter::ApplyInPlace(_workingBuffer, region, _activeItem->pixelBlockSize);
+                RebuildCaptureBitmap();
+                _undoStack.Push(std::move(*_activeItem));
+            }
+        } else {
+            _undoStack.Push(std::move(*_activeItem));
+        }
+        _activeItem.reset();
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::ExecuteUndo() {
+    if (!_undoStack.Undo()) {
+        return;
+    }
+    // Re-apply remaining pixelate regions from clean original capture.
+    _workingBuffer = _capture.DeepCopy();
+    for (const auto& item : _undoStack.Items()) {
+        if (item.tool == ToolKind::Pixelate) {
+            const IntRect region = IntRect::FromPoints(
+                static_cast<int>(item.start.x),
+                static_cast<int>(item.start.y),
+                static_cast<int>(item.end.x),
+                static_cast<int>(item.end.y));
+            PixelateFilter::ApplyInPlace(_workingBuffer, region, item.pixelBlockSize);
+        }
+    }
+    RebuildCaptureBitmap();
+    InvalidateRect(_hwnd, nullptr, FALSE);
+}
+
+void OverlayWindow::OnKeyDown(WPARAM vk) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (vk == VK_ESCAPE) {
+        if (_textEdit) {
+            CancelInlineText();
+        } else {
+            CloseSafely();
+        }
+    } else if (ctrl && vk == 'Z') {
+        ExecuteUndo();
+    } else if (ctrl && vk == 'C') {
+        ExecuteCopy();
+    } else if (ctrl && vk == 'S') {
+        ExecuteSave();
+    }
+}
+
+void OverlayWindow::UpdateCursor(int x, int y) {
+    int dummy = -1;
+    if (_hasSelection && (HitTestVerticalBar(x, y, dummy) || HitTestHorizontalBar(x, y, dummy) || HitTestColorPopover(x, y, dummy))) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return;
+    }
+
+    if (_hasSelection && _activeTool.has_value() && _selection.Contains(x, y)) {
+        switch (*_activeTool) {
+            case ToolKind::Text:
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return;
+            case ToolKind::Pen:
+            case ToolKind::Highlighter:
+                SetCursor(_penCursor ? _penCursor : LoadCursorW(nullptr, IDC_CROSS));
+                return;
+            default:
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return;
+        }
+    }
+
+    if (_hasSelection && _selection.Contains(x, y)) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
+
+    SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+}
+
+PixelBuffer OverlayWindow::ComposeSelection() {
+    CommitInlineText();
+    if (!_hasSelection || _selection.empty()) {
+        return PixelBuffer{};
+    }
+
+    PixelBuffer crop = _workingBuffer.Crop(_selection);
+    if (crop.empty()) {
+        return PixelBuffer{};
+    }
+
+    // Render vector & text annotations onto the cropped bitmap via WIC + Direct2D.
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        return crop;
+    }
+
+    ComPtr<IWICBitmap> wicBmp;
+    if (FAILED(wic->CreateBitmapFromMemory(
+            static_cast<UINT>(crop.width),
+            static_cast<UINT>(crop.height),
+            GUID_WICPixelFormat32bppPBGRA,
+            static_cast<UINT>(crop.stride),
+            static_cast<UINT>(crop.pixels.size()),
+            crop.pixels.data(),
+            &wicBmp))) {
+        return crop;
+    }
+
+    ComPtr<ID2D1RenderTarget> rt;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(_d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &rt))) {
+        return crop;
+    }
+
+    rt->BeginDraw();
+    for (const auto& item : _undoStack.Items()) {
+        if (item.tool != ToolKind::Pixelate) {
+            RenderAnnotation(rt.Get(), item, static_cast<float>(_selection.x), static_cast<float>(_selection.y));
+        }
+    }
+    rt->EndDraw();
+
+    WICRect wr{0, 0, crop.width, crop.height};
+    wicBmp->CopyPixels(&wr, static_cast<UINT>(crop.stride), static_cast<UINT>(crop.pixels.size()), crop.pixels.data());
+    for (size_t i = 3; i < crop.pixels.size(); i += 4) {
+        crop.pixels[i] = 0xFF;
+    }
+    return crop;
+}
+
+void OverlayWindow::ExecuteCopy() {
+    PixelBuffer finalImg = ComposeSelection();
+    if (!finalImg.empty() && ImageExportService::CopyToClipboard(_hwnd, finalImg)) {
+        if (_onNotify) {
+            _onNotify(L"SnapZero", L"نُسخت الصورة إلى الحافظة.");
+        }
+    }
+    CloseSafely();
+}
+
+void OverlayWindow::ExecuteSave() {
+    PixelBuffer finalImg = ComposeSelection();
+    if (finalImg.empty()) {
+        CloseSafely();
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(_settings.saveDirectory, ec);
+
+    ComPtr<IFileSaveDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+        CloseSafely();
+        return;
+    }
+
+    const COMDLG_FILTERSPEC filters[] = {
+        {L"PNG Image (*.png)", L"*.png"},
+        {L"JPEG Image (*.jpg)", L"*.jpg"},
+    };
+    dlg->SetFileTypes(2, filters);
+    dlg->SetFileTypeIndex(_settings.defaultFormat == ImageFormat::Jpg ? 2u : 1u);
+    dlg->SetDefaultExtension(_settings.defaultFormat == ImageFormat::Jpg ? L"jpg" : L"png");
+    const std::wstring defaultName = ImageExportService::BuildDefaultFileName(_settings.defaultFormat);
+    dlg->SetFileName(defaultName.c_str());
+
+    ComPtr<IShellItem> folderItem;
+    if (SUCCEEDED(SHCreateItemFromParsingName(_settings.saveDirectory.c_str(), nullptr, IID_PPV_ARGS(&folderItem)))) {
+        dlg->SetFolder(folderItem.Get());
+        dlg->SetDefaultFolder(folderItem.Get());
+    }
+
+    if (SUCCEEDED(dlg->Show(_hwnd))) {
+        ComPtr<IShellItem> resultItem;
+        if (SUCCEEDED(dlg->GetResult(&resultItem))) {
+            PWSTR rawPath = nullptr;
+            if (SUCCEEDED(resultItem->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath) {
+                std::wstring savePath(rawPath);
+                CoTaskMemFree(rawPath);
+
+                ImageFormat fmt = _settings.defaultFormat;
+                UINT typeIndex = 0;
+                if (SUCCEEDED(dlg->GetFileTypeIndex(&typeIndex))) {
+                    fmt = (typeIndex == 2) ? ImageFormat::Jpg : ImageFormat::Png;
+                }
+                if (ImageExportService::SaveCleanImage(finalImg, savePath, fmt)) {
+                    if (_onNotify) {
+                        _onNotify(L"SnapZero", L"حُفظت الصورة بنجاح.");
+                    }
+                }
+            }
+        }
+    }
+
+    CloseSafely();
+}
+
+} // namespace snapzero
