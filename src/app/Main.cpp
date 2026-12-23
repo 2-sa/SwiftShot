@@ -102,7 +102,7 @@ void StartCapture(bool fullScreen = false) {
     IntRect bounds;
     PixelBuffer buffer;
     if (!ScreenCaptureService::CaptureVirtualScreen(bounds, buffer)) {
-        g_app->tray.ShowNotification(L"SnapZero", L"تعذّر التقاط الشاشة.");
+        g_app->tray.ShowNotification(L"SwiftShot", L"تعذّر التقاط الشاشة.");
         return;
     }
 
@@ -210,6 +210,7 @@ void OpenSettings() {
             g_app->settings = updated;
             g_app->settingsStore->Save(updated);
             g_app->hotkey.Register(g_app->shared->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
+            g_app->tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(updated.hotkeyModifiers, updated.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
             StartupRegistryService::SetEnabled(updated.startWithWindows, GetCurrentExePath());
         },
         []() {
@@ -284,7 +285,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     const std::wstring tag = Utf8ToWide(res->release->tagName);
                     g_app->tray.SetAvailableUpdate(tag);
                     g_app->tray.ShowUpdateNotification(
-                        L"SnapZero",
+                        L"SwiftShot",
                         L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
                 }
             }
@@ -303,14 +304,14 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         const std::wstring tag = Utf8ToWide(res->release->tagName);
                         g_app->tray.SetAvailableUpdate(tag);
                         g_app->tray.ShowUpdateNotification(
-                            L"SnapZero",
+                            L"SwiftShot",
                             L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
                     } else if (res->status == UpdateCheckStatus::UpToDate) {
                         g_app->availableUpdate.reset();
                         g_app->tray.SetAvailableUpdate({});
-                        g_app->tray.ShowNotification(L"SnapZero", L"أنت على أحدث إصدار.");
+                        g_app->tray.ShowNotification(L"SwiftShot", L"أنت على أحدث إصدار.");
                     } else {
-                        g_app->tray.ShowNotification(L"SnapZero", L"تعذّر التحقق من التحديث.");
+                        g_app->tray.ShowNotification(L"SwiftShot", L"تعذّر التحقق من التحديث.");
                     }
                 }
             }
@@ -342,7 +343,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     PostQuitMessage(0);
                 } else {
                     g_app->tray.ShowNotification(
-                        L"SnapZero",
+                        L"SwiftShot",
                         (err && !err->empty()) ? *err : L"تعذّر تنزيل التحديث.");
                 }
             }
@@ -391,7 +392,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     // Top-level hidden window (not HWND_MESSAGE) so Explorer TaskbarCreated and WM_CLOSE broadcasts arrive.
     state.shared->hwnd = CreateWindowExW(
-        0, kMsgClassName, L"SnapZero", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
+        0, kMsgClassName, L"SwiftShot", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
     if (!state.shared->hwnd) {
         CoUninitialize();
         ReleaseMutex(mutex);
@@ -404,15 +405,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         state.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
 
+    state.tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
     state.tray.Create(state.shared->hwnd, state.appIcon);
 
     if (state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
         state.tray.ShowNotification(
-            L"SnapZero",
+            L"SwiftShot",
             L"يعمل الآن في الخلفية. اضغط اختصار الالتقاط أو أيقونة الشريط.");
     } else {
         state.tray.ShowNotification(
-            L"SnapZero",
+            L"SwiftShot",
             L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
     }
 

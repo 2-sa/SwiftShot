@@ -174,7 +174,7 @@ bool SettingsWindow::Show(HWND owner) {
     _hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         kSettingsClassName,
-        L"إعدادات SnapZero",
+        L"إعدادات SwiftShot",
         WS_POPUP | WS_VISIBLE,
         sx, sy, physW, physH,
         owner, nullptr, hInst, this);
@@ -462,7 +462,7 @@ void SettingsWindow::Render() {
     strokeRound(Rc(0.5f, 0.5f, kWinW - 1.0f, kWinH - 1.0f), 10.0f, Hex(0x313338), 1.0f);
 
     // Header.
-    drawTxt(L"إعدادات SnapZero", Rc(48, 8, 356, 30), _titleFmt.Get(), Hex(0xF2F3F5));
+    drawTxt(L"إعدادات SwiftShot", Rc(48, 8, 356, 30), _titleFmt.Get(), Hex(0xF2F3F5));
     if (_hoverId == 0) {
         fillRound(kCloseBtn, 6.0f, Hex(0xDA373C));
     }

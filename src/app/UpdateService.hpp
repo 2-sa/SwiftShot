@@ -24,7 +24,8 @@ class UpdateService {
 public:
     static constexpr const char* LatestReleaseApiUrl =
         "https://api.github.com/repos/2-sa/SnapZero/releases/latest";
-    static constexpr const char* InstallerAssetName = "SnapZero-Setup.exe";
+    static constexpr const char* InstallerAssetName = "SwiftShot-Setup.exe";
+    static constexpr const char* LegacyInstallerAssetName = "SnapZero-Setup.exe";
     static constexpr const char* ChecksumsAssetName = "SHA256SUMS.txt";
 
     UpdateService();

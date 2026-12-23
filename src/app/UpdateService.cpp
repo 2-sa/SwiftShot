@@ -372,7 +372,7 @@ std::wstring UpdateService::CurrentVersionLabel() const {
 }
 
 UpdateCheckResult UpdateService::CheckForUpdate() const {
-    const std::wstring ua = L"SnapZero/" + Utf8ToWide(_currentVersion.ToTagString());
+    const std::wstring ua = L"SwiftShot/" + Utf8ToWide(_currentVersion.ToTagString());
     std::string body;
     std::wstring err;
     if (!HttpGetToString(kLatestReleaseApiUrl, ua, L"application/vnd.github+json", 15000, body, err)) {
@@ -399,20 +399,25 @@ bool UpdateService::DownloadAndVerifyInstaller(
     outError.clear();
 
     const ReleaseAssetInfo* installerAsset = FindAsset(release, InstallerAssetName);
+    const char* selectedAssetName = InstallerAssetName;
+    if (!installerAsset) {
+        installerAsset = FindAsset(release, LegacyInstallerAssetName);
+        selectedAssetName = LegacyInstallerAssetName;
+    }
     const ReleaseAssetInfo* sumsAsset = FindAsset(release, ChecksumsAssetName);
     if (!installerAsset || !sumsAsset) {
         outError = L"ملفات الإصدار أو التحقق ناقصة.";
         return false;
     }
 
-    const std::wstring ua = L"SnapZero/" + Utf8ToWide(_currentVersion.ToTagString());
+    const std::wstring ua = L"SwiftShot/" + Utf8ToWide(_currentVersion.ToTagString());
     std::string sumsText;
     if (!HttpGetToString(sumsAsset->downloadUrl, ua, L"text/plain", 15000, sumsText, outError)) {
         return false;
     }
 
     std::string expectedSha;
-    if (!GitHubReleaseParser::TryFindExpectedSha256(sumsText, InstallerAssetName, expectedSha)) {
+    if (!GitHubReleaseParser::TryFindExpectedSha256(sumsText, selectedAssetName, expectedSha)) {
         outError = L"تعذّر إيجاد بصمة التحقق لهذا الإصدار.";
         return false;
     }
