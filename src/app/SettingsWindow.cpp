@@ -1,0 +1,637 @@
+#include "app/SettingsWindow.hpp"
+
+#include <ShObjIdl.h>
+#include <dwmapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <thread>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace snapzero {
+
+namespace {
+
+constexpr wchar_t kSettingsClassName[] = L"SnapZeroSettingsWindow";
+constexpr int kWinW = 420;
+constexpr int kWinH = 350;
+
+D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(
+        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+        static_cast<float>(rgb & 0xFF) / 255.0f,
+        a);
+}
+
+D2D1_RECT_F Rc(float x, float y, float w, float h) {
+    return D2D1::RectF(x, y, x + w, y + h);
+}
+
+bool Contains(const D2D1_RECT_F& r, int x, int y) {
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+// RTL logical rectangles inside 420x350 flat dark card.
+const D2D1_RECT_F kCloseBtn   = Rc(14, 10, 26, 26);
+const D2D1_RECT_F kTab0       = Rc(336, 46, 68, 28); // عام
+const D2D1_RECT_F kTab1       = Rc(246, 46, 84, 28); // الاختصارات
+const D2D1_RECT_F kTab2       = Rc(170, 46, 70, 28); // الصيغة
+const D2D1_RECT_F kBrowseBtn  = Rc(16, 120, 76, 32);
+const D2D1_RECT_F kStartupRow = Rc(16, 166, 388, 40);
+const D2D1_RECT_F kUpdateCard = Rc(16, 218, 388, 56);
+const D2D1_RECT_F kUpdateBtn  = Rc(28, 231, 118, 30);
+
+const D2D1_RECT_F kHotkeyBox  = Rc(168, 120, 236, 34);
+const D2D1_RECT_F kResetBtn   = Rc(16, 120, 142, 34);
+
+const D2D1_RECT_F kFmtPngCard = Rc(215, 120, 189, 70);
+const D2D1_RECT_F kFmtJpgCard = Rc(16, 120, 189, 70);
+
+const D2D1_RECT_F kSaveBtn    = Rc(16, 302, 84, 32);
+const D2D1_RECT_F kCancelBtn  = Rc(108, 302, 74, 32);
+
+} // namespace
+
+SettingsWindow::SettingsWindow(
+    const AppSettings& currentSettings,
+    std::wstring currentVersionLabel,
+    std::optional<UpdateReleaseInfo> initialAvailableUpdate,
+    std::function<UpdateCheckResult()> onCheckUpdate,
+    std::function<bool(const UpdateReleaseInfo&, const std::function<void(int)>&, std::wstring&)> onInstallUpdate,
+    std::function<void(const AppSettings&)> onSaved,
+    std::function<void()> onClosed)
+    : _settings(currentSettings)
+    , _versionLabel(std::move(currentVersionLabel))
+    , _availableUpdate(std::move(initialAvailableUpdate))
+    , _onCheckUpdate(std::move(onCheckUpdate))
+    , _onInstallUpdate(std::move(onInstallUpdate))
+    , _onSaved(std::move(onSaved))
+    , _onClosed(std::move(onClosed)) {
+    if (_availableUpdate) {
+        _updateStatus = L"يتوفر إصدار جديد (" + Utf8ToWide(_availableUpdate->tagName) + L")";
+    } else {
+        _updateStatus = L"أنت على أحدث إصدار";
+    }
+}
+
+SettingsWindow::~SettingsWindow() {
+    _alive.store(false);
+    if (_editFont) {
+        DeleteObject(_editFont);
+        _editFont = nullptr;
+    }
+    if (_editBgBrush) {
+        DeleteObject(_editBgBrush);
+        _editBgBrush = nullptr;
+    }
+}
+
+bool SettingsWindow::Show(HWND owner) {
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = WindowProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kSettingsClassName;
+        if (!RegisterClassExW(&wc)) {
+            return false;
+        }
+        registered = true;
+    }
+
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, _d2dFactory.GetAddressOf());
+    DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(_dwriteFactory.GetAddressOf()));
+
+    if (_dwriteFactory) {
+        _dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.5f, L"ar-SA", &_titleFmt);
+        _dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &_bodyFmt);
+        _dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.2f, L"ar-SA", &_smallFmt);
+        _dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"ar-SA", &_centerFmt);
+        if (_titleFmt) {
+            _titleFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            _titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            _titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (_bodyFmt) {
+            _bodyFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            _bodyFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            _bodyFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (_smallFmt) {
+            _smallFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            _smallFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            _smallFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (_centerFmt) {
+            _centerFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            _centerFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            _centerFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    const int sx = (GetSystemMetrics(SM_CXSCREEN) - kWinW) / 2;
+    const int sy = (GetSystemMetrics(SM_CYSCREEN) - kWinH) / 2;
+
+    _hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        kSettingsClassName,
+        L"إعدادات SnapZero",
+        WS_POPUP | WS_VISIBLE,
+        sx, sy, kWinW, kWinH,
+        owner, nullptr, hInst, this);
+    if (!_hwnd) {
+        return false;
+    }
+
+    // Native rounded corners on Windows 11.
+    const DWORD cornerPref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
+
+    _editFont = CreateFontW(
+        -15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    _editBgBrush = CreateSolidBrush(RGB(0x2B, 0x2D, 0x31));
+
+    _saveDirEdit = CreateWindowExW(
+        0, L"EDIT", _settings.saveDirectory.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        108, 127, 288, 18,
+        _hwnd, nullptr, hInst, nullptr);
+    if (_saveDirEdit && _editFont) {
+        SendMessageW(_saveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(_editFont), TRUE);
+    }
+
+    UpdateChildControls();
+    SetForegroundWindow(_hwnd);
+    InvalidateRect(_hwnd, nullptr, FALSE);
+    return true;
+}
+
+void SettingsWindow::FocusIfOpen() {
+    if (_hwnd) {
+        ShowWindow(_hwnd, SW_RESTORE);
+        SetForegroundWindow(_hwnd);
+    }
+}
+
+bool SettingsWindow::CreateDeviceResources() {
+    if (_rt) return true;
+    if (!_hwnd || !_d2dFactory) return false;
+    D2D1_SIZE_U sz = D2D1::SizeU(kWinW, kWinH);
+    HRESULT hr = _d2dFactory->CreateHwndRenderTarget(
+        D2D1::RenderTargetProperties(),
+        D2D1::HwndRenderTargetProperties(_hwnd, sz),
+        &_rt);
+    if (FAILED(hr)) return false;
+    _rt->CreateSolidColorBrush(Hex(0xFFFFFF), &_brush);
+    return true;
+}
+
+void SettingsWindow::DiscardDeviceResources() {
+    _brush.Reset();
+    _rt.Reset();
+}
+
+LRESULT CALLBACK SettingsWindow::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    SettingsWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<SettingsWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->_hwnd = hwnd;
+    } else {
+        self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->HandleMessage(msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(_hwnd, &ps);
+            Render();
+            EndPaint(_hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, RGB(0xF2, 0xF3, 0xF5));
+            SetBkColor(hdc, RGB(0x2B, 0x2D, 0x31));
+            return reinterpret_cast<LRESULT>(_editBgBrush);
+        }
+        case WM_LBUTTONDOWN: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            if (y < 42 && !Contains(kCloseBtn, x, y)) {
+                ReleaseCapture();
+                SendMessageW(_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                return 0;
+            }
+            OnLButtonDown(x, y);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_KEYDOWN:
+            OnKeyDown(wParam);
+            return 0;
+        case MsgUpdateCheckDone: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
+            _updateBusy = false;
+            if (res) {
+                if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
+                    _availableUpdate = *res->release;
+                    _updateStatus = L"يتوفر إصدار جديد (" + Utf8ToWide(_availableUpdate->tagName) + L")";
+                } else if (res->status == UpdateCheckStatus::UpToDate) {
+                    _availableUpdate.reset();
+                    _updateStatus = L"أنت على أحدث إصدار";
+                } else {
+                    _updateStatus = res->errorMessage.empty() ? L"تعذّر التحقق من التحديث" : res->errorMessage;
+                }
+                delete res;
+            }
+            InvalidateRect(_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case MsgUpdateProgress: {
+            const int pct = static_cast<int>(wParam);
+            _updateStatus = L"جارٍ تنزيل التحديث... " + std::to_wstring(pct) + L"%";
+            InvalidateRect(_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case MsgUpdateInstallDone: {
+            auto* err = reinterpret_cast<std::wstring*>(lParam);
+            _updateBusy = false;
+            if (wParam == 0 && err) {
+                _updateStatus = err->empty() ? L"تعذّر تنزيل التحديث" : *err;
+            }
+            delete err;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_NCDESTROY: {
+            _alive.store(false);
+            DiscardDeviceResources();
+            _titleFmt.Reset();
+            _bodyFmt.Reset();
+            _smallFmt.Reset();
+            _centerFmt.Reset();
+            _dwriteFactory.Reset();
+            _d2dFactory.Reset();
+            _hwnd = nullptr;
+            _saveDirEdit = nullptr;
+            auto cb = std::move(_onClosed);
+            if (cb) cb();
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(_hwnd, msg, wParam, lParam);
+}
+
+void SettingsWindow::UpdateChildControls() {
+    if (_saveDirEdit) {
+        ShowWindow(_saveDirEdit, _activeTab == 0 ? SW_SHOW : SW_HIDE);
+    }
+}
+
+void SettingsWindow::Render() {
+    if (!CreateDeviceResources()) return;
+    _rt->BeginDraw();
+    _rt->Clear(Hex(0x1E1F22));
+
+    auto fillRound = [&](const D2D1_RECT_F& r, float rad, D2D1_COLOR_F c) {
+        _brush->SetColor(c);
+        _rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), _brush.Get());
+    };
+    auto strokeRound = [&](const D2D1_RECT_F& r, float rad, D2D1_COLOR_F c, float w = 1.0f) {
+        _brush->SetColor(c);
+        _rt->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), _brush.Get(), w);
+    };
+    auto drawTxt = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, D2D1_COLOR_F c) {
+        if (!fmt) return;
+        _brush->SetColor(c);
+        _rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, _brush.Get());
+    };
+
+    // Outer border.
+    strokeRound(Rc(0.5f, 0.5f, kWinW - 1.0f, kWinH - 1.0f), 10.0f, Hex(0x313338), 1.0f);
+
+    // Header.
+    drawTxt(L"إعدادات SnapZero", Rc(48, 8, 356, 30), _titleFmt.Get(), Hex(0xF2F3F5));
+    if (_hoverId == 0) {
+        fillRound(kCloseBtn, 6.0f, Hex(0xDA373C));
+    }
+    drawTxt(L"✕", kCloseBtn, _centerFmt.Get(), _hoverId == 0 ? Hex(0xFFFFFF) : Hex(0x949BA4));
+
+    // Tabs.
+    auto drawTab = [&](const D2D1_RECT_F& r, const wchar_t* label, int idx) {
+        if (_activeTab == idx) {
+            fillRound(r, 6.0f, Hex(0x2B2D31));
+        }
+        drawTxt(label, r, _centerFmt.Get(), _activeTab == idx ? Hex(0xF2F3F5) : Hex(0x949BA4));
+    };
+    drawTab(kTab0, L"عام", 0);
+    drawTab(kTab1, L"الاختصارات", 1);
+    drawTab(kTab2, L"الصيغة", 2);
+
+    // Divider below tabs.
+    _brush->SetColor(Hex(0x313338));
+    _rt->DrawLine(D2D1::Point2F(0, 82), D2D1::Point2F(kWinW, 82), _brush.Get(), 1.0f);
+
+    // Content.
+    if (_activeTab == 0) {
+        drawTxt(L"مجلد الحفظ الافتراضي", Rc(16, 94, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
+        fillRound(Rc(100, 120, 304, 32), 8.0f, Hex(0x2B2D31));
+        strokeRound(Rc(100, 120, 304, 32), 8.0f, Hex(0x313338));
+
+        fillRound(kBrowseBtn, 8.0f, _hoverId == 1 ? Hex(0x35373C) : Hex(0x2B2D31));
+        strokeRound(kBrowseBtn, 8.0f, Hex(0x313338));
+        drawTxt(L"استعراض", kBrowseBtn, _centerFmt.Get(), Hex(0xF2F3F5));
+
+        // Start with Windows toggle row.
+        fillRound(kStartupRow, 8.0f, Hex(0x2B2D31));
+        strokeRound(kStartupRow, 8.0f, Hex(0x313338));
+        drawTxt(L"التشغيل تلقائياً مع ويندوز", Rc(72, 166, 320, 40), _bodyFmt.Get(), Hex(0xF2F3F5));
+
+        const D2D1_RECT_F track = Rc(28, 176, 38, 20);
+        fillRound(track, 10.0f, _settings.startWithWindows ? Hex(0x5865F2) : Hex(0x4E5058));
+        const float cx = _settings.startWithWindows ? 56.0f : 38.0f;
+        _brush->SetColor(Hex(0xFFFFFF));
+        _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, 186.0f), 7.0f, 7.0f), _brush.Get());
+
+        // Update card.
+        fillRound(kUpdateCard, 8.0f, Hex(0x2B2D31));
+        strokeRound(kUpdateCard, 8.0f, Hex(0x313338));
+        drawTxt(L"الإصدار " + _versionLabel, Rc(156, 224, 236, 22), _bodyFmt.Get(), Hex(0xF2F3F5));
+        drawTxt(_updateStatus, Rc(156, 246, 236, 20), _smallFmt.Get(),
+            _availableUpdate ? Hex(0x57F287) : Hex(0x949BA4));
+
+        const bool hasUpdate = _availableUpdate.has_value();
+        D2D1_COLOR_F btnBg = _updateBusy ? Hex(0x3A3D44) : (hasUpdate ? Hex(0x5865F2) : Hex(0x35373C));
+        fillRound(kUpdateBtn, 8.0f, btnBg);
+        const wchar_t* btnLabel = _updateBusy ? L"جارٍ العمل..." : (hasUpdate ? L"تحديث الآن" : L"التحقق من التحديثات");
+        drawTxt(btnLabel, kUpdateBtn, _centerFmt.Get(), Hex(0xFFFFFF));
+    } else if (_activeTab == 1) {
+        drawTxt(L"اختصار الالتقاط", Rc(16, 94, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
+        fillRound(kHotkeyBox, 8.0f, Hex(0x2B2D31));
+        strokeRound(kHotkeyBox, 8.0f, _listeningHotkey ? Hex(0x5865F2) : Hex(0x313338), 1.5f);
+        drawTxt(FormatHotkey(_settings.hotkeyModifiers, _settings.hotkeyVirtualKey), kHotkeyBox, _centerFmt.Get(), Hex(0xF2F3F5));
+
+        fillRound(kResetBtn, 8.0f, Hex(0x2B2D31));
+        strokeRound(kResetBtn, 8.0f, Hex(0x313338));
+        drawTxt(L"استعادة PrintScreen", kResetBtn, _centerFmt.Get(), Hex(0xF2F3F5));
+
+        drawTxt(
+            _listeningHotkey ? L"اضغط مفتاح الاختصار الآن (Esc للإلغاء)." : L"اضغط الحقل ثم اختر مفتاح الاختصار.",
+            Rc(16, 168, 388, 24), _smallFmt.Get(), Hex(0x949BA4));
+    } else {
+        drawTxt(L"صيغة الحفظ الافتراضية", Rc(16, 94, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
+
+        const bool isPng = _settings.defaultFormat != ImageFormat::Jpg;
+        fillRound(kFmtPngCard, 8.0f, isPng ? Hex(0x272B40) : Hex(0x2B2D31));
+        strokeRound(kFmtPngCard, 8.0f, isPng ? Hex(0x5865F2) : Hex(0x313338), 1.5f);
+        drawTxt(L"PNG", Rc(kFmtPngCard.left, kFmtPngCard.top + 14, 189, 22), _centerFmt.Get(), Hex(0xF2F3F5));
+        drawTxt(L"جودة كاملة", Rc(kFmtPngCard.left, kFmtPngCard.top + 38, 189, 20), _centerFmt.Get(), Hex(0x949BA4));
+
+        fillRound(kFmtJpgCard, 8.0f, !isPng ? Hex(0x272B40) : Hex(0x2B2D31));
+        strokeRound(kFmtJpgCard, 8.0f, !isPng ? Hex(0x5865F2) : Hex(0x313338), 1.5f);
+        drawTxt(L"JPG", Rc(kFmtJpgCard.left, kFmtJpgCard.top + 14, 189, 22), _centerFmt.Get(), Hex(0xF2F3F5));
+        drawTxt(L"حجم أصغر", Rc(kFmtJpgCard.left, kFmtJpgCard.top + 38, 189, 20), _centerFmt.Get(), Hex(0x949BA4));
+
+        drawTxt(L"تُحفظ الصور خاليةً من بيانات EXIF.", Rc(16, 206, 388, 24), _smallFmt.Get(), Hex(0x949BA4));
+    }
+
+    // Footer divider & buttons.
+    _brush->SetColor(Hex(0x313338));
+    _rt->DrawLine(D2D1::Point2F(0, 292), D2D1::Point2F(kWinW, 292), _brush.Get(), 1.0f);
+
+    fillRound(kCancelBtn, 8.0f, Hex(0x2B2D31));
+    strokeRound(kCancelBtn, 8.0f, Hex(0x313338));
+    drawTxt(L"إلغاء", kCancelBtn, _centerFmt.Get(), Hex(0xF2F3F5));
+
+    fillRound(kSaveBtn, 8.0f, Hex(0x5865F2));
+    drawTxt(L"حفظ", kSaveBtn, _centerFmt.Get(), Hex(0xFFFFFF));
+
+    if (_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+    }
+}
+
+void SettingsWindow::OnLButtonDown(int x, int y) {
+    if (Contains(kCloseBtn, x, y) || Contains(kCancelBtn, x, y)) {
+        CloseDialog();
+        return;
+    }
+    if (Contains(kSaveBtn, x, y)) {
+        CommitSave();
+        return;
+    }
+    if (Contains(kTab0, x, y)) {
+        _activeTab = 0; _listeningHotkey = false; UpdateChildControls(); InvalidateRect(_hwnd, nullptr, FALSE); return;
+    }
+    if (Contains(kTab1, x, y)) {
+        _activeTab = 1; UpdateChildControls(); InvalidateRect(_hwnd, nullptr, FALSE); return;
+    }
+    if (Contains(kTab2, x, y)) {
+        _activeTab = 2; _listeningHotkey = false; UpdateChildControls(); InvalidateRect(_hwnd, nullptr, FALSE); return;
+    }
+
+    if (_activeTab == 0) {
+        if (Contains(kBrowseBtn, x, y)) {
+            BrowseFolder();
+        } else if (Contains(kStartupRow, x, y)) {
+            _settings.startWithWindows = !_settings.startWithWindows;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (Contains(kUpdateBtn, x, y)) {
+            TriggerUpdateButton();
+        }
+    } else if (_activeTab == 1) {
+        if (Contains(kHotkeyBox, x, y)) {
+            _listeningHotkey = true;
+            SetFocus(_hwnd);
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (Contains(kResetBtn, x, y)) {
+            _settings.hotkeyModifiers = 0;
+            _settings.hotkeyVirtualKey = VK_SNAPSHOT;
+            _listeningHotkey = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else {
+            _listeningHotkey = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
+    } else {
+        if (Contains(kFmtPngCard, x, y)) {
+            _settings.defaultFormat = ImageFormat::Png;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (Contains(kFmtJpgCard, x, y)) {
+            _settings.defaultFormat = ImageFormat::Jpg;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
+void SettingsWindow::OnMouseMove(int x, int y) {
+    int hover = -1;
+    if (Contains(kCloseBtn, x, y)) hover = 0;
+    else if (_activeTab == 0 && Contains(kBrowseBtn, x, y)) hover = 1;
+    if (hover != _hoverId) {
+        _hoverId = hover;
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::OnKeyDown(WPARAM vk) {
+    if (_listeningHotkey) {
+        if (vk == VK_ESCAPE) {
+            _listeningHotkey = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) {
+            return;
+        }
+        uint32_t mods = 0;
+        if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+        if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+        if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+        _settings.hotkeyModifiers = mods;
+        _settings.hotkeyVirtualKey = static_cast<uint32_t>(vk);
+        _listeningHotkey = false;
+        InvalidateRect(_hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (vk == VK_ESCAPE) {
+        CloseDialog();
+    } else if (vk == VK_RETURN) {
+        CommitSave();
+    }
+}
+
+void SettingsWindow::BrowseFolder() {
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+        return;
+    }
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"اختر مجلد الحفظ الافتراضي");
+    if (SUCCEEDED(dlg->Show(_hwnd))) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR raw = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw)) && raw) {
+                _settings.saveDirectory = raw;
+                CoTaskMemFree(raw);
+                if (_saveDirEdit) {
+                    SetWindowTextW(_saveDirEdit, _settings.saveDirectory.c_str());
+                }
+            }
+        }
+    }
+}
+
+void SettingsWindow::TriggerUpdateButton() {
+    if (_updateBusy) return;
+    _updateBusy = true;
+
+    HWND hwnd = _hwnd;
+    if (_availableUpdate && _onInstallUpdate) {
+        const UpdateReleaseInfo rel = *_availableUpdate;
+        _updateStatus = L"جارٍ تنزيل التحديث...";
+        InvalidateRect(_hwnd, nullptr, FALSE);
+
+        auto installFn = _onInstallUpdate;
+        std::thread([this, hwnd, rel, installFn]() {
+            std::wstring err;
+            auto prog = [this, hwnd](int pct) {
+                if (_alive.load() && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, MsgUpdateProgress, static_cast<WPARAM>(pct), 0);
+                }
+            };
+            const bool ok = installFn(rel, prog, err);
+            if (_alive.load() && IsWindow(hwnd)) {
+                PostMessageW(hwnd, MsgUpdateInstallDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(new std::wstring(std::move(err))));
+            }
+        }).detach();
+    } else if (_onCheckUpdate) {
+        _updateStatus = L"جارٍ التحقق من التحديثات...";
+        InvalidateRect(_hwnd, nullptr, FALSE);
+
+        auto checkFn = _onCheckUpdate;
+        std::thread([this, hwnd, checkFn]() {
+            auto* res = new UpdateCheckResult(checkFn());
+            if (_alive.load() && IsWindow(hwnd)) {
+                PostMessageW(hwnd, MsgUpdateCheckDone, 0, reinterpret_cast<LPARAM>(res));
+            } else {
+                delete res;
+            }
+        }).detach();
+    } else {
+        _updateBusy = false;
+    }
+}
+
+void SettingsWindow::CommitSave() {
+    if (_saveDirEdit) {
+        const int len = GetWindowTextLengthW(_saveDirEdit);
+        if (len > 0) {
+            std::wstring dir(static_cast<size_t>(len), L'\0');
+            GetWindowTextW(_saveDirEdit, dir.data(), len + 1);
+            _settings.saveDirectory = std::move(dir);
+        }
+    }
+    if (_onSaved) {
+        _onSaved(_settings);
+    }
+    CloseDialog();
+}
+
+void SettingsWindow::CloseDialog() {
+    if (_hwnd) {
+        DestroyWindow(_hwnd);
+    }
+}
+
+std::wstring SettingsWindow::FormatHotkey(uint32_t mods, uint32_t vk) {
+    std::wstring s;
+    if (mods & MOD_CONTROL) s += L"Ctrl + ";
+    if (mods & MOD_ALT) s += L"Alt + ";
+    if (mods & MOD_SHIFT) s += L"Shift + ";
+    if (mods & MOD_WIN) s += L"Win + ";
+
+    if (vk == VK_SNAPSHOT) return s + L"PrintScreen";
+    if (vk >= '0' && vk <= '9') return s + wchar_t(vk);
+    if (vk >= 'A' && vk <= 'Z') return s + wchar_t(vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return s + L"F" + std::to_wstring(vk - VK_F1 + 1);
+    if (vk == VK_PRIOR) return s + L"PageUp";
+    if (vk == VK_NEXT) return s + L"PageDown";
+
+    wchar_t name[64]{};
+    const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    if (GetKeyNameTextW(static_cast<LONG>(scan << 16), name, 64) > 0) {
+        return s + name;
+    }
+    return s + L"Key " + std::to_wstring(vk);
+}
+
+} // namespace snapzero

@@ -1,0 +1,365 @@
+#include "app/GlobalHotkeyService.hpp"
+#include "app/OverlayWindow.hpp"
+#include "app/Resource.h"
+#include "app/ScreenCaptureService.hpp"
+#include "app/SettingsWindow.hpp"
+#include "app/StartupRegistryService.hpp"
+#include "app/TrayIconService.hpp"
+#include "app/UpdateService.hpp"
+#include "core/Settings.hpp"
+
+#include <Windows.h>
+#include <objbase.h>
+
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+
+using namespace snapzero;
+
+namespace {
+
+constexpr wchar_t kMutexName[] = L"Local\\SnapZero_SingleInstance_Mutex";
+constexpr wchar_t kMsgClassName[] = L"SnapZeroHiddenMessageWindow";
+constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
+constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
+constexpr UINT kMsgInstallFinished = WM_APP + 22;
+
+struct AppState {
+    HWND hwnd = nullptr;
+    HICON appIcon = nullptr;
+    std::unique_ptr<SettingsStore> settingsStore;
+    AppSettings settings;
+    GlobalHotkeyService hotkey;
+    TrayIconService tray;
+    UpdateService updater;
+    std::unique_ptr<OverlayWindow> overlay;
+    std::unique_ptr<SettingsWindow> settingsWin;
+
+    std::optional<UpdateReleaseInfo> availableUpdate;
+    std::atomic<bool> updateBusy{false};
+    std::atomic<bool> exiting{false};
+};
+
+AppState* g_app = nullptr;
+
+std::wstring GetCurrentExePath() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::wstring(buf, len);
+}
+
+void TrimWorkingSet() {
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
+std::wstring GetSettingsFilePath() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::wstring(buf, len) + L"\\SnapZero\\settings.json";
+    }
+    return L"settings.json";
+}
+
+void StartCapture() {
+    if (!g_app || g_app->overlay || g_app->settingsWin) {
+        if (g_app && g_app->settingsWin) g_app->settingsWin->FocusIfOpen();
+        return;
+    }
+
+    IntRect bounds;
+    PixelBuffer buffer;
+    if (!ScreenCaptureService::CaptureVirtualScreen(bounds, buffer)) {
+        g_app->tray.ShowNotification(L"SnapZero", L"تعذّر التقاط الشاشة.");
+        return;
+    }
+
+    g_app->overlay = std::make_unique<OverlayWindow>(
+        bounds,
+        std::move(buffer),
+        g_app->settings,
+        []() {
+            if (g_app) {
+                g_app->overlay.reset();
+                TrimWorkingSet();
+            }
+        },
+        [](const std::wstring& title, const std::wstring& msg) {
+            if (g_app) g_app->tray.ShowNotification(title, msg);
+        });
+
+    if (!g_app->overlay->Show()) {
+        g_app->overlay.reset();
+    }
+}
+
+void TriggerInstallAsync(const UpdateReleaseInfo& release) {
+    if (!g_app || g_app->updateBusy.exchange(true)) {
+        return;
+    }
+    g_app->tray.SetUpdateBusy(true, L"جارٍ تنزيل التحديث...");
+    HWND hwnd = g_app->hwnd;
+
+    std::thread([hwnd, release]() {
+        std::wstring installerPath;
+        std::wstring error;
+        const bool ok = g_app->updater.DownloadAndVerifyInstaller(release, {}, installerPath, error);
+        if (ok && g_app->updater.LaunchInstaller(installerPath)) {
+            if (!g_app->exiting.load() && IsWindow(hwnd)) {
+                PostMessageW(hwnd, kMsgInstallFinished, 1, 0);
+            }
+        } else {
+            if (!g_app->exiting.load() && IsWindow(hwnd)) {
+                PostMessageW(hwnd, kMsgInstallFinished, 0, reinterpret_cast<LPARAM>(new std::wstring(std::move(error))));
+            }
+        }
+    }).detach();
+}
+
+void OnTrayUpdateClick() {
+    if (!g_app || g_app->updateBusy.load()) {
+        return;
+    }
+    if (g_app->availableUpdate) {
+        TriggerInstallAsync(*g_app->availableUpdate);
+        return;
+    }
+
+    g_app->updateBusy.store(true);
+    g_app->tray.SetUpdateBusy(true, L"جارٍ التحقق...");
+    HWND hwnd = g_app->hwnd;
+    std::thread([hwnd]() {
+        auto* res = new UpdateCheckResult(g_app->updater.CheckForUpdate());
+        if (!g_app->exiting.load() && IsWindow(hwnd)) {
+            PostMessageW(hwnd, kMsgTrayUpdateDone, 0, reinterpret_cast<LPARAM>(res));
+        } else {
+            delete res;
+        }
+    }).detach();
+}
+
+void OpenSettings() {
+    if (!g_app) return;
+    if (g_app->settingsWin && g_app->settingsWin->IsOpen()) {
+        g_app->settingsWin->FocusIfOpen();
+        return;
+    }
+
+    g_app->settingsWin = std::make_unique<SettingsWindow>(
+        g_app->settings,
+        g_app->updater.CurrentVersionLabel(),
+        g_app->availableUpdate,
+        []() {
+            UpdateCheckResult res = g_app->updater.CheckForUpdate();
+            return res;
+        },
+        [](const UpdateReleaseInfo& rel, const std::function<void(int)>& prog, std::wstring& outErr) {
+            std::wstring path;
+            const bool ok = g_app->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
+            if (ok && g_app->updater.LaunchInstaller(path)) {
+                PostMessageW(g_app->hwnd, kMsgInstallFinished, 1, 0);
+                return true;
+            }
+            return false;
+        },
+        [](const AppSettings& updated) {
+            if (!g_app) return;
+            g_app->settings = updated;
+            g_app->settingsStore->Save(updated);
+            g_app->hotkey.Register(g_app->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
+            StartupRegistryService::SetEnabled(updated.startWithWindows, GetCurrentExePath());
+        },
+        []() {
+            if (g_app) {
+                g_app->settingsWin.reset();
+                TrimWorkingSet();
+            }
+        });
+
+    if (!g_app->settingsWin->Show(nullptr)) {
+        g_app->settingsWin.reset();
+    }
+}
+
+LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_HOTKEY:
+            if (wParam == GlobalHotkeyService::HotkeyId) {
+                StartCapture();
+                return 0;
+            }
+            break;
+        case TrayIconService::CallbackMessage:
+            if (lParam == WM_LBUTTONUP) {
+                StartCapture();
+                return 0;
+            }
+            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                if (g_app) g_app->tray.ShowMenu();
+                return 0;
+            }
+            if (lParam == NIN_BALLOONUSERCLICK) {
+                if (g_app && g_app->tray.IsUpdateBalloonActive()) {
+                    g_app->tray.ClearUpdateBalloonActive();
+                    OnTrayUpdateClick();
+                }
+                return 0;
+            }
+            break;
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case TrayIconService::CmdCapture: StartCapture(); return 0;
+                case TrayIconService::CmdSettings: OpenSettings(); return 0;
+                case TrayIconService::CmdUpdate: OnTrayUpdateClick(); return 0;
+                case TrayIconService::CmdExit: PostQuitMessage(0); return 0;
+                default: break;
+            }
+            break;
+        case kMsgSilentUpdateDone: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
+            if (res && g_app) {
+                if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
+                    g_app->availableUpdate = *res->release;
+                    const std::wstring tag = Utf8ToWide(res->release->tagName);
+                    g_app->tray.SetAvailableUpdate(tag);
+                    g_app->tray.ShowUpdateNotification(
+                        L"SnapZero",
+                        L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
+                }
+            }
+            delete res;
+            TrimWorkingSet();
+            return 0;
+        }
+        case kMsgTrayUpdateDone: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
+            if (g_app) {
+                g_app->updateBusy.store(false);
+                g_app->tray.SetUpdateBusy(false);
+                if (res) {
+                    if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
+                        g_app->availableUpdate = *res->release;
+                        g_app->tray.SetAvailableUpdate(Utf8ToWide(res->release->tagName));
+                        TriggerInstallAsync(*res->release);
+                    } else if (res->status == UpdateCheckStatus::UpToDate) {
+                        g_app->availableUpdate.reset();
+                        g_app->tray.SetAvailableUpdate({});
+                        g_app->tray.ShowNotification(L"SnapZero", L"أنت على أحدث إصدار.");
+                    } else {
+                        g_app->tray.ShowNotification(L"SnapZero", L"تعذّر التحقق من التحديث.");
+                    }
+                }
+            }
+            delete res;
+            TrimWorkingSet();
+            return 0;
+        }
+        case kMsgInstallFinished: {
+            auto* err = reinterpret_cast<std::wstring*>(lParam);
+            if (g_app) {
+                g_app->updateBusy.store(false);
+                g_app->tray.SetUpdateBusy(false);
+                if (wParam == 1) {
+                    PostQuitMessage(0);
+                } else {
+                    g_app->tray.ShowNotification(
+                        L"SnapZero",
+                        (err && !err->empty()) ? *err : L"تعذّر تنزيل التحديث.");
+                }
+            }
+            delete err;
+            TrimWorkingSet();
+            return 0;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    AppState state;
+    g_app = &state;
+    state.settingsStore = std::make_unique<SettingsStore>(GetSettingsFilePath());
+    state.settings = state.settingsStore->Load();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = HiddenWndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kMsgClassName;
+    RegisterClassExW(&wc);
+
+    state.hwnd = CreateWindowExW(
+        0, kMsgClassName, L"SnapZero", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+
+    state.appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_SNAPZERO));
+    if (!state.appIcon) {
+        state.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    state.tray.Create(state.hwnd, state.appIcon);
+
+    if (state.hotkey.Register(state.hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
+        state.tray.ShowNotification(
+            L"SnapZero",
+            L"يعمل الآن في الخلفية. اضغط PrintScreen أو أيقونة الشريط للالتقاط.");
+    } else {
+        state.tray.ShowNotification(
+            L"SnapZero",
+            L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
+    }
+
+    // Silent background update check 3 seconds after startup.
+    HWND hwnd = state.hwnd;
+    std::thread([hwnd]() {
+        Sleep(3000);
+        if (!g_app || g_app->exiting.load()) return;
+        auto* res = new UpdateCheckResult(g_app->updater.CheckForUpdate());
+        if (!g_app->exiting.load() && IsWindow(hwnd)) {
+            PostMessageW(hwnd, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res));
+        } else {
+            delete res;
+        }
+    }).detach();
+
+    TrimWorkingSet();
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    state.exiting.store(true);
+    state.overlay.reset();
+    state.settingsWin.reset();
+    state.hotkey.Unregister();
+    state.tray.Destroy();
+    if (state.hwnd) {
+        DestroyWindow(state.hwnd);
+        state.hwnd = nullptr;
+    }
+    g_app = nullptr;
+
+    CoUninitialize();
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return 0;
+}
