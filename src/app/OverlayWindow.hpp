@@ -22,7 +22,8 @@ public:
         PixelBuffer capture,
         AppSettings settings,
         std::function<void()> onClosed,
-        std::function<void(const std::wstring&, const std::wstring&)> onNotify);
+        std::function<void(const std::wstring&, const std::wstring&)> onNotify,
+        bool initialFullScreen = false);
     ~OverlayWindow();
 
     bool Show();
@@ -63,6 +64,7 @@ private:
     void ExecuteSave();
     void ExecuteUndo();
     void ExecuteRedo();
+    void SelectFullScreen(bool toggleAllMonitors);
     PixelBuffer ComposeSelection();
     void RebuildCaptureBitmap();
     void ReleaseHeavyResources();
@@ -95,6 +97,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _badgeFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _annotationTextFormat;
 
+    bool _initialFullScreen = false;
     bool _hasSelection = false;
     bool _isSelecting = false;
     bool _isDrawing = false;

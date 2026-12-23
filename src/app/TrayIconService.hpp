@@ -11,6 +11,7 @@ class TrayIconService {
 public:
     static constexpr UINT CallbackMessage = WM_APP + 10;
     static constexpr UINT CmdCapture = 1001;
+    static constexpr UINT CmdCaptureFullScreen = 1005;
     static constexpr UINT CmdSettings = 1002;
     static constexpr UINT CmdUpdate = 1003;
     static constexpr UINT CmdExit = 1004;

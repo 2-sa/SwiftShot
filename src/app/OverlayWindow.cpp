@@ -25,7 +25,7 @@ constexpr int kBtnSize = 32;
 constexpr int kBarPad = 3;
 constexpr int kVertBarW = kBtnSize + kBarPad * 2;        // 38
 constexpr int kVertBarH = kBtnSize * 9 + kBarPad * 2 + 8; // 7 tools + color + undo
-constexpr int kHorizBarW = kBtnSize * 3 + kBarPad * 2 + 8; // Copy, Save, Close
+constexpr int kHorizBarW = kBtnSize * 4 + kBarPad * 2 + 8; // Copy, Save, Fullscreen, Close
 constexpr int kHorizBarH = kBtnSize + kBarPad * 2;        // 38
 constexpr int kHandleSize = 6;
 constexpr UINT kInlineEditId = 4001;
@@ -83,14 +83,16 @@ OverlayWindow::OverlayWindow(
     PixelBuffer capture,
     AppSettings settings,
     std::function<void()> onClosed,
-    std::function<void(const std::wstring&, const std::wstring&)> onNotify)
+    std::function<void(const std::wstring&, const std::wstring&)> onNotify,
+    bool initialFullScreen)
     : _virtualBounds(virtualBounds)
     , _capture(std::move(capture))
     , _workingBuffer(_capture.DeepCopy())
     , _settings(std::move(settings))
     , _onClosed(std::move(onClosed))
     , _onNotify(std::move(onNotify))
-    , _activeColor(ColorRgba::FromHex(_settings.defaultColorHex)) {
+    , _activeColor(ColorRgba::FromHex(_settings.defaultColorHex))
+    , _initialFullScreen(initialFullScreen) {
     _penCursor = CreatePenCursor();
 }
 
@@ -220,6 +222,9 @@ bool OverlayWindow::Show() {
         return false;
     }
 
+    if (_initialFullScreen) {
+        SelectFullScreen(false);
+    }
     SetWindowPos(
         _hwnd, HWND_TOPMOST,
         _virtualBounds.x, _virtualBounds.y, _virtualBounds.width, _virtualBounds.height,
@@ -590,7 +595,7 @@ void OverlayWindow::RenderToolbarVertical(const IntRect& rect) {
             DrawRoundedBorder(_rt.Get(), _brush.Get(), swatch, 3.0f, HexColor(0xF2F3F5), 1.4f);
         } else {
             // Undo button (index 8, directly BELOW color swatch).
-            DrawActionGlyph(_rt.Get(), 3, btn, _undoStack.CanUndo());
+            DrawActionGlyph(_rt.Get(), 4, btn, _undoStack.CanUndo());
         }
     }
 }
@@ -600,10 +605,10 @@ void OverlayWindow::RenderToolbarHorizontal(const IntRect& rect) {
     DrawRoundedFilled(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x1E1F22, 0.95f));
     DrawRoundedBorder(_rt.Get(), _brush.Get(), bar, 8.0f, HexColor(0x313338, 1.0f), 1.0f);
 
-    // 0: Copy, 1: Save, separator, 2: Close
-    for (int i = 0; i < 3; ++i) {
+    // 0: Copy, 1: Save, 2: Fullscreen, separator, 3: Close
+    for (int i = 0; i < 4; ++i) {
         float x = static_cast<float>(rect.x + kBarPad + i * kBtnSize);
-        if (i == 2) {
+        if (i == 3) {
             x += 8.0f;
             _brush->SetColor(HexColor(0x313338));
             _rt->DrawLine(
@@ -618,7 +623,7 @@ void OverlayWindow::RenderToolbarHorizontal(const IntRect& rect) {
             static_cast<float>(rect.y + kBarPad + kBtnSize));
         if (_hoverHIndex == i) {
             DrawRoundedFilled(_rt.Get(), _brush.Get(), D2D1::RectF(btn.left + 2, btn.top + 2, btn.right - 2, btn.bottom - 2), 6.0f,
-                i == 2 ? HexColor(0xDA373C, 0.25f) : HexColor(0x35373C, 1.0f));
+                i == 3 ? HexColor(0xDA373C, 0.25f) : HexColor(0x35373C, 1.0f));
         }
         DrawActionGlyph(_rt.Get(), i, btn, true);
     }
@@ -685,7 +690,7 @@ void OverlayWindow::DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_R
 void OverlayWindow::DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& b, bool enabled) {
     const float cx = (b.left + b.right) * 0.5f;
     const float cy = (b.top + b.bottom) * 0.5f;
-    if (index == 2) {
+    if (index == 3) {
         _brush->SetColor(HexColor(0xF23F43)); // Close X
     } else {
         _brush->SetColor(enabled ? HexColor(0xDBDEE1) : HexColor(0x6D6F78));
@@ -701,11 +706,21 @@ void OverlayWindow::DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1
             rt->DrawRectangle(D2D1::RectF(cx - 3, cy - 6, cx + 3, cy - 2), _brush.Get(), 1.4f);
             rt->DrawRectangle(D2D1::RectF(cx - 3, cy + 1, cx + 3, cy + 6), _brush.Get(), 1.4f);
             break;
-        case 2: // Close
+        case 2: // Fullscreen (4 corner brackets)
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy - 2), D2D1::Point2F(cx - 6, cy - 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy - 6), D2D1::Point2F(cx - 2, cy - 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 2, cy - 6), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 6, cy - 6), D2D1::Point2F(cx + 6, cy - 2), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 2), D2D1::Point2F(cx - 6, cy + 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx - 2, cy + 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 2, cy + 6), D2D1::Point2F(cx + 6, cy + 6), _brush.Get(), 1.7f, _roundStroke.Get());
+            rt->DrawLine(D2D1::Point2F(cx + 6, cy + 6), D2D1::Point2F(cx + 6, cy + 2), _brush.Get(), 1.7f, _roundStroke.Get());
+            break;
+        case 3: // Close
             rt->DrawLine(D2D1::Point2F(cx - 5, cy - 5), D2D1::Point2F(cx + 5, cy + 5), _brush.Get(), 1.8f, _roundStroke.Get());
             rt->DrawLine(D2D1::Point2F(cx + 5, cy - 5), D2D1::Point2F(cx - 5, cy + 5), _brush.Get(), 1.8f, _roundStroke.Get());
             break;
-        case 3: // Undo
+        case 4: // Undo
             rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx - 1, cy - 6), _brush.Get(), 1.7f, _roundStroke.Get());
             rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx - 1, cy + 2), _brush.Get(), 1.7f, _roundStroke.Get());
             rt->DrawLine(D2D1::Point2F(cx - 5, cy - 2), D2D1::Point2F(cx + 4, cy - 2), _brush.Get(), 1.7f, _roundStroke.Get());
@@ -832,9 +847,9 @@ bool OverlayWindow::HitTestVerticalBar(int x, int y, int& outIndex) const {
 
 bool OverlayWindow::HitTestHorizontalBar(int x, int y, int& outIndex) const {
     if (!_horizontalBarRect.Contains(x, y)) return false;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         int bx = _horizontalBarRect.x + kBarPad + i * kBtnSize;
-        if (i == 2) bx += 8;
+        if (i == 3) bx += 8;
         if (x >= bx && x < bx + kBtnSize) {
             outIndex = i;
             return true;
@@ -987,7 +1002,8 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
             CommitInlineText();
             if (idx == 0) ExecuteCopy();
             else if (idx == 1) ExecuteSave();
-            else if (idx == 2) CloseSafely();
+            else if (idx == 2) SelectFullScreen(true);
+            else if (idx == 3) CloseSafely();
         }
         return; // Always consume clicks inside bar padding/separators.
     }
@@ -1207,6 +1223,35 @@ void OverlayWindow::ExecuteRedo() {
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
 
+void OverlayWindow::SelectFullScreen(bool toggleAllMonitors) {
+    const IntRect fullVirtual{0, 0, _virtualBounds.width, _virtualBounds.height};
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR hMon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    IntRect monitorRect = fullVirtual;
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        monitorRect = IntRect{
+            mi.rcMonitor.left - _virtualBounds.x,
+            mi.rcMonitor.top - _virtualBounds.y,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+        }.Intersect(fullVirtual);
+    }
+
+    if (toggleAllMonitors && _hasSelection && _selection == monitorRect && !(monitorRect == fullVirtual)) {
+        _selection = fullVirtual;
+    } else {
+        _selection = monitorRect;
+    }
+    _hasSelection = !_selection.empty();
+    UpdateToolbarRects();
+    if (_hwnd) {
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
 void OverlayWindow::OnKeyDown(WPARAM vk) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (vk == VK_ESCAPE) {
@@ -1215,6 +1260,8 @@ void OverlayWindow::OnKeyDown(WPARAM vk) {
         } else {
             CloseSafely();
         }
+    } else if (ctrl && vk == 'A') {
+        SelectFullScreen(true);
     } else if (ctrl && vk == 'Z') {
         ExecuteUndo();
     } else if (ctrl && vk == 'Y') {

@@ -94,7 +94,7 @@ void DeleteWString(LPARAM lp) {
     delete reinterpret_cast<std::wstring*>(lp);
 }
 
-void StartCapture() {
+void StartCapture(bool fullScreen = false) {
     if (!g_app || g_app->overlay) {
         return;
     }
@@ -118,7 +118,8 @@ void StartCapture() {
         },
         [](const std::wstring& title, const std::wstring& msg) {
             if (g_app) g_app->tray.ShowNotification(title, msg);
-        });
+        },
+        fullScreen);
 
     if (!g_app->overlay->Show()) {
         g_app->overlay.reset();
@@ -267,7 +268,8 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             break;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
-                case TrayIconService::CmdCapture: StartCapture(); return 0;
+                case TrayIconService::CmdCapture: StartCapture(false); return 0;
+                case TrayIconService::CmdCaptureFullScreen: StartCapture(true); return 0;
                 case TrayIconService::CmdSettings: OpenSettings(); return 0;
                 case TrayIconService::CmdUpdate: OnTrayUpdateClick(); return 0;
                 case TrayIconService::CmdExit: PostQuitMessage(0); return 0;
