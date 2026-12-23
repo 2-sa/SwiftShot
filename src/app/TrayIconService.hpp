@@ -23,6 +23,7 @@ public:
     void Destroy();
 
     void ShowMenu();
+    void CloseMenu();
     void ShowNotification(const std::wstring& title, const std::wstring& message);
     void ShowUpdateNotification(const std::wstring& title, const std::wstring& message);
 
@@ -34,6 +35,7 @@ public:
 
 private:
     HWND _hwnd = nullptr;
+    HWND _menuHwnd = nullptr;
     HICON _icon = nullptr;
     bool _added = false;
     bool _updateBalloonActive = false;

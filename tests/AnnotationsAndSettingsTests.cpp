@@ -112,3 +112,34 @@ SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
 
     std::filesystem::remove_all(tmpDir);
 }
+
+SNAPZERO_TEST(ToolbarPositioner_TrayMenuRespectsAllFourTaskbarEdges) {
+    using snapzero::TaskbarEdge;
+    constexpr int w = 168;
+    constexpr int h = 178;
+    constexpr int gap = 6;
+
+    // Right taskbar (workArea ends at 1860).
+    const IntRect workRight{0, 0, 1860, 1080};
+    const IntRect rRight = ToolbarPositioner::ComputeTrayMenuRect(1890, 900, workRight, TaskbarEdge::Right, w, h, gap);
+    ASSERT_EQ(rRight.right(), workRight.right() - gap);
+    ASSERT_TRUE(rRight.y >= workRight.y + gap && rRight.bottom() <= workRight.bottom() - gap);
+
+    // Left taskbar (workArea starts at 60).
+    const IntRect workLeft{60, 0, 1860, 1080};
+    const IntRect rLeft = ToolbarPositioner::ComputeTrayMenuRect(30, 1060, workLeft, TaskbarEdge::Left, w, h, gap);
+    ASSERT_EQ(rLeft.x, workLeft.x + gap);
+    ASSERT_TRUE(rLeft.bottom() <= workLeft.bottom() - gap);
+
+    // Bottom taskbar (workArea bottom is 1032).
+    const IntRect workBottom{0, 0, 1920, 1032};
+    const IntRect rBottom = ToolbarPositioner::ComputeTrayMenuRect(1900, 1056, workBottom, TaskbarEdge::Bottom, w, h, gap);
+    ASSERT_EQ(rBottom.bottom(), workBottom.bottom() - gap);
+    ASSERT_TRUE(rBottom.right() <= workBottom.right() - gap);
+
+    // Top taskbar (workArea starts at y = 48).
+    const IntRect workTop{0, 48, 1920, 1032};
+    const IntRect rTop = ToolbarPositioner::ComputeTrayMenuRect(1800, 20, workTop, TaskbarEdge::Top, w, h, gap);
+    ASSERT_EQ(rTop.y, workTop.y + gap);
+    ASSERT_TRUE(rTop.x >= workTop.x + gap && rTop.right() <= workTop.right() - gap);
+}

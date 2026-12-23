@@ -4,6 +4,14 @@
 
 namespace snapzero {
 
+enum class TaskbarEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+    Unknown,
+};
+
 struct ToolbarLayout {
     IntRect horizontalRect;
     IntRect verticalRect;
@@ -20,6 +28,15 @@ public:
         int hHeight,
         int vWidth,
         int vHeight) noexcept;
+
+    static IntRect ComputeTrayMenuRect(
+        int cursorX,
+        int cursorY,
+        const IntRect& workArea,
+        TaskbarEdge edge,
+        int menuW,
+        int menuH,
+        int gap = 6) noexcept;
 };
 
 } // namespace snapzero
