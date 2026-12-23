@@ -291,6 +291,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_INSTALLER));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
@@ -310,7 +311,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         WS_EX_TOPMOST | WS_EX_APPWINDOW,
         kClassName,
         L"SwiftShot Setup",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         sx, sy, physW, physH,
         nullptr, nullptr, hInstance, nullptr);
     if (!state.hwnd) {
@@ -318,8 +319,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         return 1;
     }
 
+    const DWORD darkMode = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(state.hwnd, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(state.hwnd, 33, &cornerPref, sizeof(cornerPref));
+    RenderSplash(state);
+    ShowWindow(state.hwnd, SW_SHOW);
+    UpdateWindow(state.hwnd);
 
     HWND hwnd = state.hwnd;
     const bool uninstall = state.uninstallMode;

@@ -192,6 +192,13 @@ LRESULT CALLBACK TrayMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         case WM_ERASEBKGND:
+            if (!s->rt) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                static HBRUSH s_eraseBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+                FillRect(hdc, &rc, s_eraseBrush);
+            }
             return 1;
         case WM_MOUSEMOVE: {
             const int ly = static_cast<int>(GET_Y_LPARAM(lParam) / s->dpiScale);
@@ -342,6 +349,8 @@ void TrayIconService::ShowMenu() {
         wc.lpfnWndProc = TrayMenuWndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+        wc.hbrBackground = s_bgBrush;
         wc.lpszClassName = kTrayMenuClass;
         if (!RegisterClassExW(&wc)) {
             return;
@@ -419,7 +428,7 @@ void TrayIconService::ShowMenu() {
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kTrayMenuClass,
         L"",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         rect.x, rect.y, rect.width, rect.height,
         _hwnd, nullptr, hInst, state);
     if (!popup) {
@@ -428,11 +437,15 @@ void TrayIconService::ShowMenu() {
     }
 
     _menuHwnd = popup;
+    const DWORD darkMode = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(popup, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND on Windows 11
     DwmSetWindowAttribute(popup, 33, &cornerPref, sizeof(cornerPref));
+    RenderTrayMenu(*state);
+    ShowWindow(popup, SW_SHOW);
+    UpdateWindow(popup);
     SetForegroundWindow(popup);
     SetFocus(popup);
-    InvalidateRect(popup, nullptr, FALSE);
 }
 
 void TrayIconService::ShowNotification(const std::wstring& title, const std::wstring& message) {
