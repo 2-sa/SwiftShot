@@ -1,2 +1,2 @@
-#include "${CMAKE_SOURCE_DIR}/src/installer/Resource.h"
-IDR_PAYLOAD RCDATA "${SNAPZERO_PAYLOAD_BIN}"
+#include "@CMAKE_SOURCE_DIR@/src/installer/Resource.h"
+IDR_PAYLOAD RCDATA "@SNAPZERO_PAYLOAD_BIN@"

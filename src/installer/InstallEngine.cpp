@@ -94,26 +94,41 @@ bool ExtractEmbeddedPayload(const std::wstring& destPath, std::wstring& outError
 
     uint64_t expectedRawLen = 0;
     memcpy(&expectedRawLen, rawData, sizeof(expectedRawLen));
+    constexpr uint64_t kMaxPayloadBytes = 64ULL * 1024 * 1024;
+    if (expectedRawLen == 0 || expectedRawLen > kMaxPayloadBytes) {
+        outError = L"Embedded payload size is invalid.";
+        return false;
+    }
     const uint8_t* compPtr = rawData + sizeof(uint64_t);
     const size_t compLen = totalSize - sizeof(uint64_t);
 
-    DECOMPRESSOR_HANDLE decomp = nullptr;
-    if (!CreateDecompressor(COMPRESS_ALGORITHM_MSZIP, nullptr, &decomp)) {
+    struct DecompGuard {
+        DECOMPRESSOR_HANDLE handle = nullptr;
+        ~DecompGuard() { if (handle) CloseDecompressor(handle); }
+    };
+    DecompGuard decomp;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_MSZIP, nullptr, &decomp.handle)) {
         outError = FormatWin32Error(GetLastError());
         return false;
     }
 
-    std::vector<uint8_t> output(static_cast<size_t>(expectedRawLen));
+    std::vector<uint8_t> output;
+    try {
+        output.resize(static_cast<size_t>(expectedRawLen));
+    } catch (...) {
+        outError = L"Insufficient memory to extract payload.";
+        return false;
+    }
+
     SIZE_T outBytes = 0;
     const BOOL ok = Decompress(
-        decomp,
+        decomp.handle,
         const_cast<uint8_t*>(compPtr),
         compLen,
         output.data(),
         output.size(),
         &outBytes);
     const DWORD decompErr = ok ? 0 : GetLastError();
-    CloseDecompressor(decomp);
 
     if (!ok || outBytes != expectedRawLen) {
         outError = FormatWin32Error(decompErr);
@@ -321,17 +336,23 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     if (progress) progress(85, L"حذف الملفات...");
     std::filesystem::remove(installDir + L"\\" + kAppExeName, ec);
 
-    // Schedule removal of install folder (including running uninstaller) after exit.
-    std::wstring cmdArgs = L"/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + installDir + L"\"";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmdLine = L"cmd.exe " + cmdArgs;
-    if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    // Validate installDir before passing to cmd.exe for delayed removal.
+    const std::filesystem::path dirPath(installDir);
+    const bool safeDir = !installDir.empty()
+        && installDir.find(L'"') == std::wstring::npos
+        && _wcsicmp(dirPath.filename().c_str(), L"SnapZero") == 0;
+    if (safeDir) {
+        std::wstring cmdLine = L"cmd.exe /c for /l %i in (1,1,10) do (rmdir /s /q \""
+            + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0)";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
     }
 
     if (progress) progress(100, L"أُزيل SnapZero بنجاح.");

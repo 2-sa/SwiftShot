@@ -69,7 +69,8 @@ SettingsWindow::SettingsWindow(
     , _onCheckUpdate(std::move(onCheckUpdate))
     , _onInstallUpdate(std::move(onInstallUpdate))
     , _onSaved(std::move(onSaved))
-    , _onClosed(std::move(onClosed)) {
+    , _onClosed(std::move(onClosed))
+    , _aliveState(std::make_shared<AliveState>()) {
     if (_availableUpdate) {
         _updateStatus = L"يتوفر إصدار جديد (" + Utf8ToWide(_availableUpdate->tagName) + L")";
     } else {
@@ -78,7 +79,18 @@ SettingsWindow::SettingsWindow(
 }
 
 SettingsWindow::~SettingsWindow() {
-    _alive.store(false);
+    {
+        std::lock_guard<std::mutex> lock(_aliveState->mtx);
+        _aliveState->alive = false;
+        _aliveState->hwnd = nullptr;
+    }
+    if (_hwnd && !_destroying) {
+        _destroying = true;
+        _onClosed = nullptr; // Do not re-enter owner's reset() during destructor.
+        SetWindowLongPtrW(_hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(_hwnd);
+        _hwnd = nullptr;
+    }
     if (_editFont) {
         DeleteObject(_editFont);
         _editFont = nullptr;
@@ -139,18 +151,28 @@ bool SettingsWindow::Show(HWND owner) {
         }
     }
 
-    const int sx = (GetSystemMetrics(SM_CXSCREEN) - kWinW) / 2;
-    const int sy = (GetSystemMetrics(SM_CYSCREEN) - kWinH) / 2;
+    const UINT sysDpi = GetDpiForSystem();
+    _dpiScale = (sysDpi > 0) ? (static_cast<float>(sysDpi) / 96.0f) : 1.0f;
+    const int physW = static_cast<int>(kWinW * _dpiScale);
+    const int physH = static_cast<int>(kWinH * _dpiScale);
+    const int sx = (GetSystemMetrics(SM_CXSCREEN) - physW) / 2;
+    const int sy = (GetSystemMetrics(SM_CYSCREEN) - physH) / 2;
 
     _hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         kSettingsClassName,
         L"إعدادات SnapZero",
         WS_POPUP | WS_VISIBLE,
-        sx, sy, kWinW, kWinH,
+        sx, sy, physW, physH,
         owner, nullptr, hInst, this);
     if (!_hwnd) {
         return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_aliveState->mtx);
+        _aliveState->hwnd = _hwnd;
+        _aliveState->alive = true;
     }
 
     // Native rounded corners on Windows 11.
@@ -158,7 +180,7 @@ bool SettingsWindow::Show(HWND owner) {
     DwmSetWindowAttribute(_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
 
     _editFont = CreateFontW(
-        -15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        -static_cast<int>(14 * _dpiScale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     _editBgBrush = CreateSolidBrush(RGB(0x2B, 0x2D, 0x31));
@@ -166,7 +188,10 @@ bool SettingsWindow::Show(HWND owner) {
     _saveDirEdit = CreateWindowExW(
         0, L"EDIT", _settings.saveDirectory.c_str(),
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        108, 127, 288, 18,
+        static_cast<int>(108 * _dpiScale),
+        static_cast<int>(125 * _dpiScale),
+        static_cast<int>(288 * _dpiScale),
+        static_cast<int>(22 * _dpiScale),
         _hwnd, nullptr, hInst, nullptr);
     if (_saveDirEdit && _editFont) {
         SendMessageW(_saveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(_editFont), TRUE);
@@ -188,10 +213,16 @@ void SettingsWindow::FocusIfOpen() {
 bool SettingsWindow::CreateDeviceResources() {
     if (_rt) return true;
     if (!_hwnd || !_d2dFactory) return false;
-    D2D1_SIZE_U sz = D2D1::SizeU(kWinW, kWinH);
+    RECT rc{};
+    GetClientRect(_hwnd, &rc);
+    const UINT32 pxW = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
+    const UINT32 pxH = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
     HRESULT hr = _d2dFactory->CreateHwndRenderTarget(
-        D2D1::RenderTargetProperties(),
-        D2D1::HwndRenderTargetProperties(_hwnd, sz),
+        D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f),
+        D2D1::HwndRenderTargetProperties(_hwnd, D2D1::SizeU(pxW, pxH)),
         &_rt);
     if (FAILED(hr)) return false;
     _rt->CreateSolidColorBrush(Hex(0xFFFFFF), &_brush);
@@ -235,8 +266,9 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return reinterpret_cast<LRESULT>(_editBgBrush);
         }
         case WM_LBUTTONDOWN: {
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
+            const float scale = (_dpiScale > 0.0f) ? _dpiScale : 1.0f;
+            const int x = static_cast<int>(GET_X_LPARAM(lParam) / scale);
+            const int y = static_cast<int>(GET_Y_LPARAM(lParam) / scale);
             if (y < 42 && !Contains(kCloseBtn, x, y)) {
                 ReleaseCapture();
                 SendMessageW(_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -245,12 +277,22 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             OnLButtonDown(x, y);
             return 0;
         }
-        case WM_MOUSEMOVE:
-            OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        case WM_MOUSEMOVE: {
+            const float scale = (_dpiScale > 0.0f) ? _dpiScale : 1.0f;
+            OnMouseMove(
+                static_cast<int>(GET_X_LPARAM(lParam) / scale),
+                static_cast<int>(GET_Y_LPARAM(lParam) / scale));
             return 0;
+        }
         case WM_KEYDOWN:
             OnKeyDown(wParam);
             return 0;
+        case WM_SYSKEYDOWN:
+            if (_listeningHotkey) {
+                OnKeyDown(wParam);
+                return 0;
+            }
+            break;
         case MsgUpdateCheckDone: {
             auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
             _updateBusy = false;
@@ -286,7 +328,12 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_NCDESTROY: {
-            _alive.store(false);
+            {
+                std::lock_guard<std::mutex> lock(_aliveState->mtx);
+                _aliveState->alive = false;
+                _aliveState->hwnd = nullptr;
+            }
+            SetWindowLongPtrW(_hwnd, GWLP_USERDATA, 0);
             DiscardDeviceResources();
             _titleFmt.Reset();
             _bodyFmt.Reset();
@@ -315,6 +362,7 @@ void SettingsWindow::UpdateChildControls() {
 void SettingsWindow::Render() {
     if (!CreateDeviceResources()) return;
     _rt->BeginDraw();
+    _rt->SetTransform(D2D1::Matrix3x2F::Scale(_dpiScale, _dpiScale));
     _rt->Clear(Hex(0x1E1F22));
 
     auto fillRound = [&](const D2D1_RECT_F& r, float rad, D2D1_COLOR_F c) {
@@ -554,23 +602,30 @@ void SettingsWindow::TriggerUpdateButton() {
     if (_updateBusy) return;
     _updateBusy = true;
 
-    HWND hwnd = _hwnd;
+    std::shared_ptr<AliveState> aliveState = _aliveState;
     if (_availableUpdate && _onInstallUpdate) {
         const UpdateReleaseInfo rel = *_availableUpdate;
         _updateStatus = L"جارٍ تنزيل التحديث...";
         InvalidateRect(_hwnd, nullptr, FALSE);
 
         auto installFn = _onInstallUpdate;
-        std::thread([this, hwnd, rel, installFn]() {
+        std::thread([aliveState, rel, installFn]() {
             std::wstring err;
-            auto prog = [this, hwnd](int pct) {
-                if (_alive.load() && IsWindow(hwnd)) {
-                    PostMessageW(hwnd, MsgUpdateProgress, static_cast<WPARAM>(pct), 0);
+            auto prog = [aliveState](int pct) {
+                std::lock_guard<std::mutex> lock(aliveState->mtx);
+                if (aliveState->alive && aliveState->hwnd && IsWindow(aliveState->hwnd)) {
+                    PostMessageW(aliveState->hwnd, MsgUpdateProgress, static_cast<WPARAM>(pct), 0);
                 }
             };
             const bool ok = installFn(rel, prog, err);
-            if (_alive.load() && IsWindow(hwnd)) {
-                PostMessageW(hwnd, MsgUpdateInstallDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(new std::wstring(std::move(err))));
+            auto* heapErr = new std::wstring(std::move(err));
+            std::lock_guard<std::mutex> lock(aliveState->mtx);
+            if (aliveState->alive && aliveState->hwnd && IsWindow(aliveState->hwnd)) {
+                if (!PostMessageW(aliveState->hwnd, MsgUpdateInstallDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(heapErr))) {
+                    delete heapErr;
+                }
+            } else {
+                delete heapErr;
             }
         }).detach();
     } else if (_onCheckUpdate) {
@@ -578,10 +633,13 @@ void SettingsWindow::TriggerUpdateButton() {
         InvalidateRect(_hwnd, nullptr, FALSE);
 
         auto checkFn = _onCheckUpdate;
-        std::thread([this, hwnd, checkFn]() {
+        std::thread([aliveState, checkFn]() {
             auto* res = new UpdateCheckResult(checkFn());
-            if (_alive.load() && IsWindow(hwnd)) {
-                PostMessageW(hwnd, MsgUpdateCheckDone, 0, reinterpret_cast<LPARAM>(res));
+            std::lock_guard<std::mutex> lock(aliveState->mtx);
+            if (aliveState->alive && aliveState->hwnd && IsWindow(aliveState->hwnd)) {
+                if (!PostMessageW(aliveState->hwnd, MsgUpdateCheckDone, 0, reinterpret_cast<LPARAM>(res))) {
+                    delete res;
+                }
             } else {
                 delete res;
             }

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -27,20 +28,25 @@ constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
 constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
 constexpr UINT kMsgInstallFinished = WM_APP + 22;
 
-struct AppState {
+struct SharedWorkerState {
+    std::mutex mtx;
     HWND hwnd = nullptr;
+    bool exiting = false;
+    UpdateService updater;
+};
+
+struct AppState {
+    std::shared_ptr<SharedWorkerState> shared = std::make_shared<SharedWorkerState>();
     HICON appIcon = nullptr;
     std::unique_ptr<SettingsStore> settingsStore;
     AppSettings settings;
     GlobalHotkeyService hotkey;
     TrayIconService tray;
-    UpdateService updater;
     std::unique_ptr<OverlayWindow> overlay;
     std::unique_ptr<SettingsWindow> settingsWin;
 
     std::optional<UpdateReleaseInfo> availableUpdate;
     std::atomic<bool> updateBusy{false};
-    std::atomic<bool> exiting{false};
 };
 
 AppState* g_app = nullptr;
@@ -62,6 +68,26 @@ std::wstring GetSettingsFilePath() {
         return std::wstring(buf, len) + L"\\SnapZero\\settings.json";
     }
     return L"settings.json";
+}
+
+void PostToMain(const std::shared_ptr<SharedWorkerState>& shared, UINT msg, WPARAM wp, LPARAM lp, void (*cleanup)(LPARAM) = nullptr) {
+    std::lock_guard<std::mutex> lock(shared->mtx);
+    if (!shared->exiting && shared->hwnd && IsWindow(shared->hwnd)) {
+        if (PostMessageW(shared->hwnd, msg, wp, lp)) {
+            return;
+        }
+    }
+    if (cleanup) {
+        cleanup(lp);
+    }
+}
+
+void DeleteCheckResult(LPARAM lp) {
+    delete reinterpret_cast<UpdateCheckResult*>(lp);
+}
+
+void DeleteWString(LPARAM lp) {
+    delete reinterpret_cast<std::wstring*>(lp);
 }
 
 void StartCapture() {
@@ -101,20 +127,17 @@ void TriggerInstallAsync(const UpdateReleaseInfo& release) {
         return;
     }
     g_app->tray.SetUpdateBusy(true, L"جارٍ تنزيل التحديث...");
-    HWND hwnd = g_app->hwnd;
+    std::shared_ptr<SharedWorkerState> shared = g_app->shared;
 
-    std::thread([hwnd, release]() {
+    std::thread([shared, release]() {
         std::wstring installerPath;
         std::wstring error;
-        const bool ok = g_app->updater.DownloadAndVerifyInstaller(release, {}, installerPath, error);
-        if (ok && g_app->updater.LaunchInstaller(installerPath)) {
-            if (!g_app->exiting.load() && IsWindow(hwnd)) {
-                PostMessageW(hwnd, kMsgInstallFinished, 1, 0);
-            }
+        const bool ok = shared->updater.DownloadAndVerifyInstaller(release, {}, installerPath, error);
+        if (ok && shared->updater.LaunchInstaller(installerPath)) {
+            PostToMain(shared, kMsgInstallFinished, 1, 0);
         } else {
-            if (!g_app->exiting.load() && IsWindow(hwnd)) {
-                PostMessageW(hwnd, kMsgInstallFinished, 0, reinterpret_cast<LPARAM>(new std::wstring(std::move(error))));
-            }
+            auto* errPtr = new std::wstring(std::move(error));
+            PostToMain(shared, kMsgInstallFinished, 0, reinterpret_cast<LPARAM>(errPtr), DeleteWString);
         }
     }).detach();
 }
@@ -130,14 +153,11 @@ void OnTrayUpdateClick() {
 
     g_app->updateBusy.store(true);
     g_app->tray.SetUpdateBusy(true, L"جارٍ التحقق...");
-    HWND hwnd = g_app->hwnd;
-    std::thread([hwnd]() {
-        auto* res = new UpdateCheckResult(g_app->updater.CheckForUpdate());
-        if (!g_app->exiting.load() && IsWindow(hwnd)) {
-            PostMessageW(hwnd, kMsgTrayUpdateDone, 0, reinterpret_cast<LPARAM>(res));
-        } else {
-            delete res;
-        }
+    std::shared_ptr<SharedWorkerState> shared = g_app->shared;
+
+    std::thread([shared]() {
+        auto* res = new UpdateCheckResult(shared->updater.CheckForUpdate());
+        PostToMain(shared, kMsgTrayUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
     }).detach();
 }
 
@@ -148,19 +168,19 @@ void OpenSettings() {
         return;
     }
 
+    std::shared_ptr<SharedWorkerState> shared = g_app->shared;
     g_app->settingsWin = std::make_unique<SettingsWindow>(
         g_app->settings,
-        g_app->updater.CurrentVersionLabel(),
+        shared->updater.CurrentVersionLabel(),
         g_app->availableUpdate,
-        []() {
-            UpdateCheckResult res = g_app->updater.CheckForUpdate();
-            return res;
+        [shared]() {
+            return shared->updater.CheckForUpdate();
         },
-        [](const UpdateReleaseInfo& rel, const std::function<void(int)>& prog, std::wstring& outErr) {
+        [shared](const UpdateReleaseInfo& rel, const std::function<void(int)>& prog, std::wstring& outErr) {
             std::wstring path;
-            const bool ok = g_app->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
-            if (ok && g_app->updater.LaunchInstaller(path)) {
-                PostMessageW(g_app->hwnd, kMsgInstallFinished, 1, 0);
+            const bool ok = shared->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
+            if (ok && shared->updater.LaunchInstaller(path)) {
+                PostToMain(shared, kMsgInstallFinished, 1, 0);
                 return true;
             }
             return false;
@@ -169,7 +189,7 @@ void OpenSettings() {
             if (!g_app) return;
             g_app->settings = updated;
             g_app->settingsStore->Save(updated);
-            g_app->hotkey.Register(g_app->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
+            g_app->hotkey.Register(g_app->shared->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
             StartupRegistryService::SetEnabled(updated.startWithWindows, GetCurrentExePath());
         },
         []() {
@@ -242,8 +262,11 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (res) {
                     if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
                         g_app->availableUpdate = *res->release;
-                        g_app->tray.SetAvailableUpdate(Utf8ToWide(res->release->tagName));
-                        TriggerInstallAsync(*res->release);
+                        const std::wstring tag = Utf8ToWide(res->release->tagName);
+                        g_app->tray.SetAvailableUpdate(tag);
+                        g_app->tray.ShowUpdateNotification(
+                            L"SnapZero",
+                            L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
                     } else if (res->status == UpdateCheckStatus::UpToDate) {
                         g_app->availableUpdate.reset();
                         g_app->tray.SetAvailableUpdate({});
@@ -304,22 +327,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wc.lpfnWndProc = HiddenWndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = kMsgClassName;
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc)) {
+        CoUninitialize();
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
 
-    state.hwnd = CreateWindowExW(
+    state.shared->hwnd = CreateWindowExW(
         0, kMsgClassName, L"SnapZero", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+    if (!state.shared->hwnd) {
+        CoUninitialize();
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
 
     state.appIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_SNAPZERO));
     if (!state.appIcon) {
         state.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
 
-    state.tray.Create(state.hwnd, state.appIcon);
+    state.tray.Create(state.shared->hwnd, state.appIcon);
 
-    if (state.hotkey.Register(state.hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
+    if (state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
         state.tray.ShowNotification(
             L"SnapZero",
-            L"يعمل الآن في الخلفية. اضغط PrintScreen أو أيقونة الشريط للالتقاط.");
+            L"يعمل الآن في الخلفية. اضغط اختصار الالتقاط أو أيقونة الشريط.");
     } else {
         state.tray.ShowNotification(
             L"SnapZero",
@@ -327,16 +361,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     // Silent background update check 3 seconds after startup.
-    HWND hwnd = state.hwnd;
-    std::thread([hwnd]() {
+    std::shared_ptr<SharedWorkerState> shared = state.shared;
+    std::thread([shared]() {
         Sleep(3000);
-        if (!g_app || g_app->exiting.load()) return;
-        auto* res = new UpdateCheckResult(g_app->updater.CheckForUpdate());
-        if (!g_app->exiting.load() && IsWindow(hwnd)) {
-            PostMessageW(hwnd, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res));
-        } else {
-            delete res;
+        {
+            std::lock_guard<std::mutex> lock(shared->mtx);
+            if (shared->exiting) return;
         }
+        auto* res = new UpdateCheckResult(shared->updater.CheckForUpdate());
+        PostToMain(shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
     }).detach();
 
     TrimWorkingSet();
@@ -347,15 +380,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    state.exiting.store(true);
+    {
+        std::lock_guard<std::mutex> lock(state.shared->mtx);
+        state.shared->exiting = true;
+        state.shared->hwnd = nullptr;
+    }
     state.overlay.reset();
     state.settingsWin.reset();
     state.hotkey.Unregister();
     state.tray.Destroy();
-    if (state.hwnd) {
-        DestroyWindow(state.hwnd);
-        state.hwnd = nullptr;
-    }
     g_app = nullptr;
 
     CoUninitialize();
