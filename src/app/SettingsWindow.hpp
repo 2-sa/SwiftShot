@@ -43,6 +43,8 @@ public:
     void FocusIfOpen();
     bool IsOpen() const noexcept { return _hwnd != nullptr; }
 
+    static std::wstring FormatHotkey(uint32_t mods, uint32_t vk);
+
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
@@ -60,8 +62,6 @@ private:
     void TriggerUpdateButton();
     void CommitSave();
     void CloseDialog();
-
-    static std::wstring FormatHotkey(uint32_t mods, uint32_t vk);
 
     AppSettings _settings{};
     std::wstring _versionLabel;
