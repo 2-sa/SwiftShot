@@ -67,6 +67,7 @@ void TrayIconService::ShowMenu() {
     }
 
     AppendMenuW(menu, MF_STRING, CmdCapture, L"التقاط");
+    AppendMenuW(menu, MF_STRING, CmdCaptureFullScreen, L"التقاط الشاشة كاملة");
     AppendMenuW(menu, MF_STRING, CmdSettings, L"الإعدادات");
 
     std::wstring updateLabel;
