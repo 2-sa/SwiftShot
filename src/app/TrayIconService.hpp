@@ -25,6 +25,7 @@ public:
     void ShowMenu();
     void CloseMenu();
     void SetTooltip(const std::wstring& tooltip);
+    void SetNotificationsEnabled(bool enabled) noexcept { _notificationsEnabled = enabled; }
     void ShowNotification(const std::wstring& title, const std::wstring& message);
     void ShowUpdateNotification(const std::wstring& title, const std::wstring& message);
 
@@ -41,6 +42,7 @@ private:
     bool _added = false;
     bool _updateBalloonActive = false;
     bool _updateBusy = false;
+    bool _notificationsEnabled = true;
     std::wstring _tooltip = L"SwiftShot";
     std::wstring _availableTag;
     std::wstring _busyLabel;

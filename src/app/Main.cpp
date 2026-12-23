@@ -211,6 +211,7 @@ void OpenSettings() {
             g_app->settingsStore->Save(updated);
             g_app->hotkey.Register(g_app->shared->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
             g_app->tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(updated.hotkeyModifiers, updated.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
+            g_app->tray.SetNotificationsEnabled(updated.showNotifications);
             StartupRegistryService::SetEnabled(updated.startWithWindows, GetCurrentExePath());
         },
         []() {
@@ -406,6 +407,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     state.tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
+    state.tray.SetNotificationsEnabled(state.settings.showNotifications);
     state.tray.Create(state.shared->hwnd, state.appIcon);
 
     if (!state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
