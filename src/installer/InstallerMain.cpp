@@ -1,0 +1,302 @@
+#include "installer/InstallEngine.hpp"
+#include "installer/Resource.h"
+
+#include <Windows.h>
+#include <d2d1.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <string>
+#include <thread>
+
+using Microsoft::WRL::ComPtr;
+using snapzero::installer::InstallEngine;
+using snapzero::installer::InstallResult;
+
+namespace {
+
+constexpr wchar_t kClassName[] = L"SnapZeroSetupSplash";
+constexpr UINT kMsgProgress = WM_APP + 1;
+constexpr UINT kMsgDone = WM_APP + 2;
+
+struct ProgressPayload {
+    int percent;
+    std::wstring status;
+};
+
+struct SplashState {
+    HWND hwnd = nullptr;
+    int width = 320;
+    int height = 320;
+    bool uninstallMode = false;
+    int percent = 5;
+    std::wstring status = L"جارٍ التجهيز...";
+    bool failed = false;
+    std::wstring errorText;
+    std::wstring errorDetail;
+
+    ComPtr<ID2D1Factory> d2d;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<ID2D1HwndRenderTarget> rt;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> titleFmt;
+    ComPtr<IDWriteTextFormat> statusFmt;
+    ComPtr<IDWriteTextFormat> errFmt;
+};
+
+SplashState* g_state = nullptr;
+
+D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(
+        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+        static_cast<float>(rgb & 0xFF) / 255.0f,
+        a);
+}
+
+void EnsureRt(SplashState& s) {
+    if (s.rt || !s.hwnd || !s.d2d) return;
+    s.d2d->CreateHwndRenderTarget(
+        D2D1::RenderTargetProperties(),
+        D2D1::HwndRenderTargetProperties(s.hwnd, D2D1::SizeU(static_cast<UINT32>(s.width), static_cast<UINT32>(s.height))),
+        &s.rt);
+    if (s.rt) {
+        s.rt->CreateSolidColorBrush(Hex(0xFFFFFF), &s.brush);
+    }
+}
+
+void RenderSplash(SplashState& s) {
+    EnsureRt(s);
+    if (!s.rt) return;
+
+    s.rt->BeginDraw();
+    s.rt->Clear(Hex(0x1E1F22));
+
+    auto fillRound = [&](float x, float y, float w, float h, float r, D2D1_COLOR_F c) {
+        s.brush->SetColor(c);
+        s.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), s.brush.Get());
+    };
+    auto strokeRound = [&](float x, float y, float w, float h, float r, D2D1_COLOR_F c, float wdt = 1.0f) {
+        s.brush->SetColor(c);
+        s.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), s.brush.Get(), wdt);
+    };
+
+    strokeRound(0.5f, 0.5f, static_cast<float>(s.width) - 1.0f, static_cast<float>(s.height) - 1.0f, 12.0f, Hex(0x313338), 1.0f);
+
+    if (!s.uninstallMode) {
+        // Discord-like viewfinder badge.
+        const float bx = 130.0f;
+        const float by = 48.0f;
+        fillRound(bx, by, 60.0f, 60.0f, 14.0f, Hex(0x5865F2));
+        s.brush->SetColor(Hex(0xFFFFFF));
+        const float l = bx + 16, r = bx + 44, t = by + 16, b = by + 44, a = 8;
+        s.rt->DrawLine(D2D1::Point2F(l, t + a), D2D1::Point2F(l, t), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(l, t), D2D1::Point2F(l + a, t), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(r - a, t), D2D1::Point2F(r, t), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(r, t), D2D1::Point2F(r, t + a), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(l, b - a), D2D1::Point2F(l, b), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(l, b), D2D1::Point2F(l + a, b), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(r - a, b), D2D1::Point2F(r, b), s.brush.Get(), 2.8f);
+        s.rt->DrawLine(D2D1::Point2F(r, b), D2D1::Point2F(r, b - a), s.brush.Get(), 2.8f);
+        s.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx + 30.0f, by + 30.0f), 4.5f, 4.5f), s.brush.Get());
+    }
+
+    const float titleY = s.uninstallMode ? 36.0f : 126.0f;
+    s.brush->SetColor(Hex(0xF2F3F5));
+    if (s.titleFmt) {
+        s.rt->DrawTextW(L"SnapZero", 8, s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
+    }
+
+    const float statusY = titleY + 34.0f;
+    s.brush->SetColor(Hex(0x949BA4));
+    if (s.statusFmt) {
+        s.rt->DrawTextW(s.status.c_str(), static_cast<UINT32>(s.status.size()), s.statusFmt.Get(),
+            D2D1::RectF(20, statusY, static_cast<float>(s.width) - 20, statusY + 24), s.brush.Get());
+    }
+
+    // Progress bar.
+    const float barY = statusY + 38.0f;
+    const float barW = static_cast<float>(s.width) - 80.0f;
+    fillRound(40.0f, barY, barW, 5.0f, 2.5f, Hex(0x313338));
+    const float fillW = std::max(8.0f, barW * (static_cast<float>(std::clamp(s.percent, 0, 100)) / 100.0f));
+    fillRound(40.0f, barY, fillW, 5.0f, 2.5f, s.failed ? Hex(0xDA373C) : Hex(0x5865F2));
+
+    if (s.failed) {
+        s.brush->SetColor(Hex(0xF23F43));
+        if (s.errFmt) {
+            s.rt->DrawTextW(s.errorText.c_str(), static_cast<UINT32>(s.errorText.size()), s.errFmt.Get(),
+                D2D1::RectF(20, barY + 14, static_cast<float>(s.width) - 20, barY + 34), s.brush.Get());
+            s.brush->SetColor(Hex(0x949BA4));
+            s.rt->DrawTextW(s.errorDetail.c_str(), static_cast<UINT32>(s.errorDetail.size()), s.errFmt.Get(),
+                D2D1::RectF(20, barY + 34, static_cast<float>(s.width) - 20, barY + 62), s.brush.Get());
+        }
+
+        const float btnY = static_cast<float>(s.height) - 46.0f;
+        fillRound(110.0f, btnY, 100.0f, 30.0f, 8.0f, Hex(0x2B2D31));
+        strokeRound(110.0f, btnY, 100.0f, 30.0f, 8.0f, Hex(0x313338));
+        s.brush->SetColor(Hex(0xF2F3F5));
+        if (s.statusFmt) {
+            s.rt->DrawTextW(L"إغلاق", 5, s.statusFmt.Get(), D2D1::RectF(110, btnY, 210, btnY + 30), s.brush.Get());
+        }
+    }
+
+    if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+        s.brush.Reset();
+        s.rt.Reset();
+    }
+}
+
+LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            if (g_state) RenderSplash(*g_state);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_LBUTTONDOWN: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            if (g_state && g_state->failed && x >= 110 && x <= 210 && y >= g_state->height - 46 && y <= g_state->height - 16) {
+                PostQuitMessage(1);
+                return 0;
+            }
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
+        }
+        case kMsgProgress: {
+            auto* p = reinterpret_cast<ProgressPayload*>(lParam);
+            if (p && g_state) {
+                g_state->percent = p->percent;
+                g_state->status = std::move(p->status);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            delete p;
+            return 0;
+        }
+        case kMsgDone: {
+            auto* r = reinterpret_cast<InstallResult*>(lParam);
+            if (r && g_state) {
+                if (r->success) {
+                    if (!g_state->uninstallMode) {
+                        InstallEngine::LaunchInstalledApp(r->installedExePath);
+                    }
+                    g_state->percent = 100;
+                    g_state->status = g_state->uninstallMode ? L"أُزيل SnapZero بنجاح." : L"اكتمل التثبيت!";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    SetTimer(hwnd, 1, 600, nullptr);
+                } else {
+                    g_state->failed = true;
+                    g_state->status = g_state->uninstallMode ? L"تعذّرت الإزالة" : L"تعذّر التثبيت";
+                    g_state->errorText = L"خطأ في خطوة: " + r->stepLabel;
+                    g_state->errorDetail = r->errorDetail;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            delete r;
+            return 0;
+        }
+        case WM_TIMER:
+            KillTimer(hwnd, 1);
+            PostQuitMessage(0);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
+    SplashState state;
+    g_state = &state;
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--uninstall") != nullptr) {
+        state.uninstallMode = true;
+        state.height = 200;
+        state.status = L"جارٍ إزالة SnapZero...";
+    } else {
+        state.status = L"جارٍ تثبيت SnapZero...";
+    }
+
+    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, state.d2d.GetAddressOf());
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(state.dwrite.GetAddressOf()));
+    if (state.dwrite) {
+        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"en-us", &state.titleFmt);
+        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &state.statusFmt);
+        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"ar-SA", &state.errFmt);
+        if (state.titleFmt) {
+            state.titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            state.titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (state.statusFmt) {
+            state.statusFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            state.statusFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            state.statusFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (state.errFmt) {
+            state.errFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            state.errFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = SplashWndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_INSTALLER));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClassName;
+    RegisterClassExW(&wc);
+
+    const int sx = (GetSystemMetrics(SM_CXSCREEN) - state.width) / 2;
+    const int sy = (GetSystemMetrics(SM_CYSCREEN) - state.height) / 2;
+    state.hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_APPWINDOW,
+        kClassName,
+        L"SnapZero Setup",
+        WS_POPUP | WS_VISIBLE,
+        sx, sy, state.width, state.height,
+        nullptr, nullptr, hInstance, nullptr);
+
+    const DWORD cornerPref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(state.hwnd, 33, &cornerPref, sizeof(cornerPref));
+
+    HWND hwnd = state.hwnd;
+    const bool uninstall = state.uninstallMode;
+    std::thread([hwnd, uninstall]() {
+        auto progress = [hwnd](int pct, const std::wstring& status) {
+            PostMessageW(hwnd, kMsgProgress, 0, reinterpret_cast<LPARAM>(new ProgressPayload{pct, status}));
+        };
+        InstallResult res = uninstall
+            ? InstallEngine::Uninstall(progress)
+            : InstallEngine::Install(progress);
+        PostMessageW(hwnd, kMsgDone, 0, reinterpret_cast<LPARAM>(new InstallResult(std::move(res))));
+    }).detach();
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    state.brush.Reset();
+    state.rt.Reset();
+    state.titleFmt.Reset();
+    state.statusFmt.Reset();
+    state.errFmt.Reset();
+    state.dwrite.Reset();
+    state.d2d.Reset();
+    g_state = nullptr;
+    return static_cast<int>(msg.wParam);
+}
