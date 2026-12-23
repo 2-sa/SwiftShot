@@ -70,7 +70,7 @@ AppSettings AppSettings::CreateDefault(std::wstring defaultSaveDirectory) {
         ? GetDefaultPicturesSnapZero()
         : std::move(defaultSaveDirectory);
     s.defaultFormat = ImageFormat::Png;
-    s.startWithWindows = false;
+    s.startWithWindows = true;
     s.defaultColorHex = "#FF2D2D";
     return s;
 }
