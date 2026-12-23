@@ -1,0 +1,43 @@
+#pragma once
+
+#include <Windows.h>
+#include <shellapi.h>
+
+#include <string>
+
+namespace snapzero {
+
+class TrayIconService {
+public:
+    static constexpr UINT CallbackMessage = WM_APP + 10;
+    static constexpr UINT CmdCapture = 1001;
+    static constexpr UINT CmdSettings = 1002;
+    static constexpr UINT CmdUpdate = 1003;
+    static constexpr UINT CmdExit = 1004;
+
+    ~TrayIconService();
+
+    bool Create(HWND hwnd, HICON icon);
+    void Destroy();
+
+    void ShowMenu();
+    void ShowNotification(const std::wstring& title, const std::wstring& message);
+    void ShowUpdateNotification(const std::wstring& title, const std::wstring& message);
+
+    void SetAvailableUpdate(const std::wstring& tagName);
+    void SetUpdateBusy(bool isBusy, const std::wstring& label = {});
+
+    bool IsUpdateBalloonActive() const noexcept { return _updateBalloonActive; }
+    void ClearUpdateBalloonActive() noexcept { _updateBalloonActive = false; }
+
+private:
+    HWND _hwnd = nullptr;
+    HICON _icon = nullptr;
+    bool _added = false;
+    bool _updateBalloonActive = false;
+    bool _updateBusy = false;
+    std::wstring _availableTag;
+    std::wstring _busyLabel;
+};
+
+} // namespace snapzero
