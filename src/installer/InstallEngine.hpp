@@ -1,0 +1,25 @@
+#pragma once
+
+#include <functional>
+#include <string>
+
+namespace snapzero::installer {
+
+struct InstallResult {
+    bool success = false;
+    std::wstring stepLabel;
+    std::wstring errorDetail;
+    std::wstring installedExePath;
+};
+
+class InstallEngine {
+public:
+    using ProgressFn = std::function<void(int percent, const std::wstring& status)>;
+
+    static std::wstring DefaultInstallDirectory();
+    static InstallResult Install(const ProgressFn& progress);
+    static InstallResult Uninstall(const ProgressFn& progress);
+    static bool LaunchInstalledApp(const std::wstring& exePath);
+};
+
+} // namespace snapzero::installer
