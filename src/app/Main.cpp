@@ -408,11 +408,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     state.tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
     state.tray.Create(state.shared->hwnd, state.appIcon);
 
-    if (state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
-        state.tray.ShowNotification(
-            L"SwiftShot",
-            L"يعمل الآن في الخلفية. اضغط اختصار الالتقاط أو أيقونة الشريط.");
-    } else {
+    if (!state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
         state.tray.ShowNotification(
             L"SwiftShot",
             L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
