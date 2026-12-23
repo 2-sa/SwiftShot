@@ -62,6 +62,7 @@ private:
     void ExecuteCopy();
     void ExecuteSave();
     void ExecuteUndo();
+    void ExecuteRedo();
     PixelBuffer ComposeSelection();
     void RebuildCaptureBitmap();
     void ReleaseHeavyResources();
