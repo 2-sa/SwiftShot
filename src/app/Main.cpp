@@ -35,6 +35,7 @@ struct SharedWorkerState {
     std::mutex mtx;
     HWND hwnd = nullptr;
     bool exiting = false;
+    std::atomic<bool> updateBusy{false};
     UpdateService updater;
 };
 
@@ -49,7 +50,6 @@ struct AppState {
     std::unique_ptr<SettingsWindow> settingsWin;
 
     std::optional<UpdateReleaseInfo> availableUpdate;
-    std::atomic<bool> updateBusy{false};
 };
 
 AppState* g_app = nullptr;
@@ -95,8 +95,7 @@ void DeleteWString(LPARAM lp) {
 }
 
 void StartCapture() {
-    if (!g_app || g_app->overlay || g_app->settingsWin) {
-        if (g_app && g_app->settingsWin) g_app->settingsWin->FocusIfOpen();
+    if (!g_app || g_app->overlay) {
         return;
     }
 
@@ -127,7 +126,7 @@ void StartCapture() {
 }
 
 void TriggerInstallAsync(const UpdateReleaseInfo& release) {
-    if (!g_app || g_app->updateBusy.exchange(true)) {
+    if (!g_app || g_app->shared->updateBusy.exchange(true)) {
         return;
     }
     g_app->tray.SetUpdateBusy(true, L"جارٍ تنزيل التحديث...");
@@ -147,7 +146,7 @@ void TriggerInstallAsync(const UpdateReleaseInfo& release) {
 }
 
 void OnTrayUpdateClick() {
-    if (!g_app || g_app->updateBusy.load()) {
+    if (!g_app || g_app->shared->updateBusy.load()) {
         return;
     }
     if (g_app->availableUpdate) {
@@ -155,7 +154,7 @@ void OnTrayUpdateClick() {
         return;
     }
 
-    g_app->updateBusy.store(true);
+    g_app->shared->updateBusy.store(true);
     g_app->tray.SetUpdateBusy(true, L"جارٍ التحقق...");
     std::shared_ptr<SharedWorkerState> shared = g_app->shared;
 
@@ -184,13 +183,26 @@ void OpenSettings() {
             return res;
         },
         [shared](const UpdateReleaseInfo& rel, const std::function<void(int)>& prog, std::wstring& outErr) {
+            if (shared->updateBusy.exchange(true)) {
+                outErr = L"عملية تحديث أخرى قيد التنفيذ.";
+                return false;
+            }
             std::wstring path;
             const bool ok = shared->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
             if (ok && shared->updater.LaunchInstaller(path)) {
                 PostToMain(shared, kMsgInstallFinished, 1, 0);
                 return true;
             }
+            shared->updateBusy.store(false);
             return false;
+        },
+        [](bool listening) {
+            if (!g_app) return;
+            if (listening) {
+                g_app->hotkey.Unregister();
+            } else {
+                g_app->hotkey.Register(g_app->shared->hwnd, g_app->settings.hotkeyModifiers, g_app->settings.hotkeyVirtualKey);
+            }
         },
         [](const AppSettings& updated) {
             if (!g_app) return;
@@ -281,7 +293,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case kMsgTrayUpdateDone: {
             auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
             if (g_app) {
-                g_app->updateBusy.store(false);
+                g_app->shared->updateBusy.store(false);
                 g_app->tray.SetUpdateBusy(false);
                 if (res) {
                     if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
@@ -322,7 +334,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case kMsgInstallFinished: {
             auto* err = reinterpret_cast<std::wstring*>(lParam);
             if (g_app) {
-                g_app->updateBusy.store(false);
+                g_app->shared->updateBusy.store(false);
                 g_app->tray.SetUpdateBusy(false);
                 if (wParam == 1) {
                     PostQuitMessage(0);

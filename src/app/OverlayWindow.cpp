@@ -728,13 +728,23 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
 
     switch (item.tool) {
         case ToolKind::Pen:
-            for (size_t i = 1; i < item.points.size(); ++i) {
-                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush, item.strokeWidth, _roundStroke.Get());
+            if (item.points.size() == 1) {
+                const auto p = pt(item.points[0]);
+                const float r = item.strokeWidth * 0.5f;
+                rt->FillEllipse(D2D1::Ellipse(p, r, r), brush);
+            } else {
+                for (size_t i = 1; i < item.points.size(); ++i) {
+                    rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush, item.strokeWidth, _roundStroke.Get());
+                }
             }
             break;
         case ToolKind::Highlighter: {
             brush->SetOpacity(0.35f);
-            if (item.points.size() >= 2 && _d2dFactory) {
+            if (item.points.size() == 1) {
+                const auto p = pt(item.points[0]);
+                const float r = item.strokeWidth * 2.25f;
+                rt->FillEllipse(D2D1::Ellipse(p, r, r), brush);
+            } else if (item.points.size() >= 2 && _d2dFactory) {
                 ComPtr<ID2D1PathGeometry> geom;
                 if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&geom))) {
                     ComPtr<ID2D1GeometrySink> sink;
@@ -1178,6 +1188,25 @@ void OverlayWindow::ExecuteUndo() {
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
 
+void OverlayWindow::ExecuteRedo() {
+    if (!_undoStack.Redo()) {
+        return;
+    }
+    _workingBuffer = _capture.DeepCopy();
+    for (const auto& item : _undoStack.Items()) {
+        if (item.tool == ToolKind::Pixelate) {
+            const IntRect region = IntRect::FromPoints(
+                static_cast<int>(item.start.x),
+                static_cast<int>(item.start.y),
+                static_cast<int>(item.end.x),
+                static_cast<int>(item.end.y));
+            PixelateFilter::ApplyInPlace(_workingBuffer, region, item.pixelBlockSize);
+        }
+    }
+    RebuildCaptureBitmap();
+    InvalidateRect(_hwnd, nullptr, FALSE);
+}
+
 void OverlayWindow::OnKeyDown(WPARAM vk) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (vk == VK_ESCAPE) {
@@ -1188,6 +1217,8 @@ void OverlayWindow::OnKeyDown(WPARAM vk) {
         }
     } else if (ctrl && vk == 'Z') {
         ExecuteUndo();
+    } else if (ctrl && vk == 'Y') {
+        ExecuteRedo();
     } else if (ctrl && vk == 'C') {
         ExecuteCopy();
     } else if (ctrl && vk == 'S') {

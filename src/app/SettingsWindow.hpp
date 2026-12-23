@@ -34,6 +34,7 @@ public:
         std::optional<UpdateReleaseInfo> initialAvailableUpdate,
         std::function<UpdateCheckResult()> onCheckUpdate,
         std::function<bool(const UpdateReleaseInfo&, const std::function<void(int)>&, std::wstring&)> onInstallUpdate,
+        std::function<void(bool)> onHotkeyListeningChanged,
         std::function<void(const AppSettings&)> onSaved,
         std::function<void()> onClosed);
     ~SettingsWindow();
@@ -50,6 +51,8 @@ private:
     void DiscardDeviceResources();
     void Render();
     void UpdateChildControls();
+    void SetListeningHotkey(bool listening);
+    void ApplyDpiScale(UINT dpi);
     void OnLButtonDown(int x, int y);
     void OnMouseMove(int x, int y);
     void OnKeyDown(WPARAM vk);
@@ -65,6 +68,7 @@ private:
     std::optional<UpdateReleaseInfo> _availableUpdate;
     std::function<UpdateCheckResult()> _onCheckUpdate;
     std::function<bool(const UpdateReleaseInfo&, const std::function<void(int)>&, std::wstring&)> _onInstallUpdate;
+    std::function<void(bool)> _onHotkeyListeningChanged;
     std::function<void(const AppSettings&)> _onSaved;
     std::function<void()> _onClosed;
 
@@ -84,7 +88,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _smallFmt;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _centerFmt;
 
-    int _activeTab = 0; // 0: عام, 1: الاختصارات, 2: الصيغة
+    int _activeTab = 0; // 0: عام, 1: الاختصارات, 2: الصيغة, 3: التحديث
     bool _listeningHotkey = false;
     bool _updateBusy = false;
     std::wstring _updateStatus;
