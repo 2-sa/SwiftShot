@@ -255,6 +255,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
             state.statusFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         if (state.errFmt) {
+            state.errFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
             state.errFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             state.errFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
@@ -273,8 +274,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     state.dpiScale = (sysDpi > 0) ? (static_cast<float>(sysDpi) / 96.0f) : 1.0f;
     const int physW = static_cast<int>(state.width * state.dpiScale);
     const int physH = static_cast<int>(state.height * state.dpiScale);
-    const int sx = (GetSystemMetrics(SM_CXSCREEN) - physW) / 2;
-    const int sy = (GetSystemMetrics(SM_CYSCREEN) - physH) / 2;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR hMon = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(hMon, &mi);
+    const int sx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - physW) / 2;
+    const int sy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - physH) / 2;
     state.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_APPWINDOW,
         kClassName,

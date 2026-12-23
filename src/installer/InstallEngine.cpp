@@ -60,21 +60,43 @@ void StopRunningSnapZero() {
         return;
     }
 
+    std::vector<DWORD> pids;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID != selfPid && _wcsicmp(pe.szExeFile, kAppExeName) == 0) {
-                HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-                if (proc) {
-                    TerminateProcess(proc, 0);
-                    WaitForSingleObject(proc, 2500);
-                    CloseHandle(proc);
-                }
+                pids.push_back(pe.th32ProcessID);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+
+    // Send graceful WM_CLOSE first so SnapZero removes its tray icon cleanly.
+    for (DWORD pid : pids) {
+        struct EnumCtx { DWORD targetPid; };
+        EnumCtx ctx{pid};
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            DWORD winPid = 0;
+            GetWindowThreadProcessId(hwnd, &winPid);
+            if (winPid == c->targetPid) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+    }
+
+    for (DWORD pid : pids) {
+        HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (proc) {
+            if (WaitForSingleObject(proc, 1500) == WAIT_TIMEOUT) {
+                TerminateProcess(proc, 0);
+                WaitForSingleObject(proc, 2000);
+            }
+            CloseHandle(proc);
+        }
+    }
 }
 
 bool ExtractEmbeddedPayload(const std::wstring& destPath, std::wstring& outError) {
@@ -154,7 +176,7 @@ void TryCreateShortcut(const std::wstring& lnkPath, const std::wstring& targetEx
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(lnkPath).parent_path(), ec);
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IShellLinkW* link = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) && link) {
         link->SetPath(targetExe.c_str());
@@ -169,7 +191,9 @@ void TryCreateShortcut(const std::wstring& lnkPath, const std::wstring& targetEx
         }
         link->Release();
     }
-    CoUninitialize();
+    if (SUCCEEDED(coHr)) {
+        CoUninitialize();
+    }
 }
 
 std::wstring GetStartMenuShortcutPath() {
@@ -225,15 +249,20 @@ void RegisterUninstall(
 std::wstring ResolveInstalledDir() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS && key) {
-        wchar_t buf[MAX_PATH]{};
-        DWORD size = sizeof(buf);
         DWORD type = 0;
-        const bool ok = RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS
-            && type == REG_SZ && buf[0] != L'\0';
-        RegCloseKey(key);
-        if (ok) {
-            return std::wstring(buf);
+        DWORD size = 0;
+        if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, nullptr, &size) == ERROR_SUCCESS
+            && type == REG_SZ && size > sizeof(wchar_t) && size < 65536) {
+            std::wstring buf(size / sizeof(wchar_t), L'\0');
+            if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &size) == ERROR_SUCCESS) {
+                RegCloseKey(key);
+                while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+                if (!buf.empty()) {
+                    return buf;
+                }
+            }
         }
+        RegCloseKey(key);
     }
     return InstallEngine::DefaultInstallDirectory();
 }

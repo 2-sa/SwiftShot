@@ -148,13 +148,15 @@ bool SettingsStore::Save(const AppSettings& settings) const {
         }
     }
 
-    std::filesystem::rename(tmpPath, _filePath, ec);
-    if (ec) {
-        std::filesystem::remove(_filePath, ec);
-        ec.clear();
-        std::filesystem::rename(tmpPath, _filePath, ec);
+    const BOOL moved = MoveFileExW(
+        tmpPath.c_str(),
+        _filePath.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!moved) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
     }
-    return !ec;
+    return true;
 }
 
 } // namespace snapzero

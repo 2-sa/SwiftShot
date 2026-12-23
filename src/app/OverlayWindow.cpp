@@ -472,7 +472,7 @@ void OverlayWindow::Render() {
         _rt->PushAxisAlignedClip(selF, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (const auto& item : _undoStack.Items()) {
             if (item.tool != ToolKind::Pixelate) {
-                RenderAnnotation(_rt.Get(), item, 0.0f, 0.0f);
+                RenderAnnotation(_rt.Get(), _brush.Get(), item, 0.0f, 0.0f);
             }
         }
         if (_activeItem) {
@@ -487,7 +487,7 @@ void OverlayWindow::Render() {
                 _brush->SetColor(HexColor(0x5865F2, 0.9f));
                 _rt->DrawRectangle(ToRectF(pr), _brush.Get(), 1.5f, _dashedStroke.Get());
             } else {
-                RenderAnnotation(_rt.Get(), *_activeItem, 0.0f, 0.0f);
+                RenderAnnotation(_rt.Get(), _brush.Get(), *_activeItem, 0.0f, 0.0f);
             }
         }
         _rt->PopAxisAlignedClip();
@@ -717,18 +717,19 @@ void OverlayWindow::DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1
     }
 }
 
-void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem& item, float offsetX, float offsetY) {
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(rt->CreateSolidColorBrush(ToD2D(item.color), &brush))) {
+void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const AnnotationItem& item, float offsetX, float offsetY) {
+    if (!brush) {
         return;
     }
+    brush->SetColor(ToD2D(item.color));
+    brush->SetOpacity(1.0f);
 
     auto pt = [&](PointF p) { return D2D1::Point2F(p.x - offsetX, p.y - offsetY); };
 
     switch (item.tool) {
         case ToolKind::Pen:
             for (size_t i = 1; i < item.points.size(); ++i) {
-                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush.Get(), item.strokeWidth, _roundStroke.Get());
+                rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush, item.strokeWidth, _roundStroke.Get());
             }
             break;
         case ToolKind::Highlighter: {
@@ -744,19 +745,20 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem
                         }
                         sink->EndFigure(D2D1_FIGURE_END_OPEN);
                         sink->Close();
-                        rt->DrawGeometry(geom.Get(), brush.Get(), item.strokeWidth * 4.5f, _roundStroke.Get());
+                        rt->DrawGeometry(geom.Get(), brush, item.strokeWidth * 4.5f, _roundStroke.Get());
                     }
                 }
             }
+            brush->SetOpacity(1.0f);
             break;
         }
         case ToolKind::Line:
-            rt->DrawLine(pt(item.start), pt(item.end), brush.Get(), item.strokeWidth, _roundStroke.Get());
+            rt->DrawLine(pt(item.start), pt(item.end), brush, item.strokeWidth, _roundStroke.Get());
             break;
         case ToolKind::Arrow: {
             const auto p1 = pt(item.start);
             const auto p2 = pt(item.end);
-            rt->DrawLine(p1, p2, brush.Get(), item.strokeWidth, _roundStroke.Get());
+            rt->DrawLine(p1, p2, brush, item.strokeWidth, _roundStroke.Get());
             const float dx = p2.x - p1.x;
             const float dy = p2.y - p1.y;
             const float angle = std::atan2(dy, dx);
@@ -765,11 +767,11 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem
             rt->DrawLine(
                 p2,
                 D2D1::Point2F(p2.x - headLen * std::cos(angle - spread), p2.y - headLen * std::sin(angle - spread)),
-                brush.Get(), item.strokeWidth, _roundStroke.Get());
+                brush, item.strokeWidth, _roundStroke.Get());
             rt->DrawLine(
                 p2,
                 D2D1::Point2F(p2.x - headLen * std::cos(angle + spread), p2.y - headLen * std::sin(angle + spread)),
-                brush.Get(), item.strokeWidth, _roundStroke.Get());
+                brush, item.strokeWidth, _roundStroke.Get());
             break;
         }
         case ToolKind::Rectangle: {
@@ -777,7 +779,7 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem
             const float t = std::min(item.start.y, item.end.y) - offsetY;
             const float r = std::max(item.start.x, item.end.x) - offsetX;
             const float b = std::max(item.start.y, item.end.y) - offsetY;
-            rt->DrawRectangle(D2D1::RectF(l, t, r, b), brush.Get(), item.strokeWidth);
+            rt->DrawRectangle(D2D1::RectF(l, t, r, b), brush, item.strokeWidth);
             break;
         }
         case ToolKind::Text: {
@@ -789,14 +791,14 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, const AnnotationItem
                     rtl ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
                 const auto origin = pt(item.start);
                 const D2D1_RECT_F box = rtl
-                    ? D2D1::RectF(origin.x - 500.0f, origin.y, origin.x + 8.0f, origin.y + 300.0f)
+                    ? D2D1::RectF(origin.x - 280.0f, origin.y, origin.x + 220.0f, origin.y + 300.0f)
                     : D2D1::RectF(origin.x, origin.y, origin.x + 500.0f, origin.y + 300.0f);
                 rt->DrawTextW(
                     item.text.c_str(),
                     static_cast<UINT32>(item.text.size()),
                     _annotationTextFormat.Get(),
                     box,
-                    brush.Get());
+                    brush);
             }
             break;
         }
@@ -859,9 +861,35 @@ int OverlayWindow::HitTestResizeHandle(int x, int y) const {
     return -1;
 }
 
+LRESULT CALLBACK OverlayWindow::TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<OverlayWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN) {
+            self->CommitInlineText();
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            self->CancelInlineText();
+            SetFocus(self->_hwnd);
+            return 0;
+        }
+    }
+    if (msg == WM_CHAR && (wParam == '\r' || wParam == 0x1B)) {
+        return 0; // Suppress beep.
+    }
+    return CallWindowProcW(self->_origTextEditProc, hwnd, msg, wParam, lParam);
+}
+
 void OverlayWindow::BeginInlineText(int x, int y) {
     CommitInlineText();
-    _inlineTextPos = POINT{x, y};
+    const int boxW = 220;
+    const int boxH = 30;
+    const int clampedX = std::clamp(x, _selection.x, std::max(_selection.x, _selection.right() - boxW));
+    const int clampedY = std::clamp(y, _selection.y, std::max(_selection.y, _selection.bottom() - boxH));
+    _inlineTextPos = POINT{clampedX, clampedY};
     if (!_textEditFont) {
         _textEditFont = CreateFontW(
             -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
@@ -871,10 +899,13 @@ void OverlayWindow::BeginInlineText(int x, int y) {
     _textEdit = CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-        x, y, 220, 30,
+        clampedX, clampedY, boxW, boxH,
         _hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kInlineEditId)),
         GetModuleHandleW(nullptr), nullptr);
     if (_textEdit) {
+        SetWindowLongPtrW(_textEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        _origTextEditProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(_textEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TextEditSubclassProc)));
         SendMessageW(_textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(_textEditFont), TRUE);
         SetFocus(_textEdit);
     }
@@ -1231,13 +1262,16 @@ PixelBuffer OverlayWindow::ComposeSelection() {
         return crop;
     }
 
-    rt->BeginDraw();
-    for (const auto& item : _undoStack.Items()) {
-        if (item.tool != ToolKind::Pixelate) {
-            RenderAnnotation(rt.Get(), item, static_cast<float>(_selection.x), static_cast<float>(_selection.y));
+    ComPtr<ID2D1SolidColorBrush> exportBrush;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &exportBrush))) {
+        rt->BeginDraw();
+        for (const auto& item : _undoStack.Items()) {
+            if (item.tool != ToolKind::Pixelate) {
+                RenderAnnotation(rt.Get(), exportBrush.Get(), item, static_cast<float>(_selection.x), static_cast<float>(_selection.y));
+            }
         }
+        rt->EndDraw();
     }
-    rt->EndDraw();
 
     WICRect wr{0, 0, crop.width, crop.height};
     wicBmp->CopyPixels(&wr, static_cast<UINT>(crop.stride), static_cast<UINT>(crop.pixels.size()), crop.pixels.data());

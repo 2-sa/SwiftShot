@@ -18,6 +18,7 @@ public:
     ~TrayIconService();
 
     bool Create(HWND hwnd, HICON icon);
+    bool Recreate();
     void Destroy();
 
     void ShowMenu();

@@ -425,6 +425,15 @@ bool UpdateService::DownloadAndVerifyInstaller(
     }
     const auto tempDir = baseTemp / "SnapZeroUpdates";
     std::filesystem::create_directories(tempDir, ec);
+
+    // Clean stale update installers so temp storage never accumulates.
+    for (const auto& entry : std::filesystem::directory_iterator(tempDir, ec)) {
+        if (entry.is_regular_file()) {
+            std::error_code rmEc;
+            std::filesystem::remove(entry.path(), rmEc);
+        }
+    }
+
     const std::wstring destPath = (tempDir / (release.tagName + "-SnapZero-Setup.exe")).wstring();
 
     if (!HttpDownloadToFile(installerAsset->downloadUrl, ua, destPath, onProgress, outError)) {
