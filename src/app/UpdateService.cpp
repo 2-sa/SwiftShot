@@ -18,7 +18,7 @@ namespace snapzero {
 namespace {
 
 constexpr const char* kLatestReleaseApiUrl =
-    "https://api.github.com/repos/2-sa/SnapZero/releases/latest";
+    "https://api.github.com/repos/2-sa/SwiftShot/releases/latest";
 constexpr int kMaxRedirects = 5;
 constexpr uint64_t kMaxDownloadBytes = 50ULL * 1024 * 1024; // 50 MB safety cap
 

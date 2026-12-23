@@ -116,6 +116,8 @@ bool SettingsWindow::Show(HWND owner) {
         wc.lpfnWndProc = WindowProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+        wc.hbrBackground = s_bgBrush;
         wc.lpszClassName = kSettingsClassName;
         if (!RegisterClassExW(&wc)) {
             return false;
@@ -175,7 +177,7 @@ bool SettingsWindow::Show(HWND owner) {
         WS_EX_APPWINDOW,
         kSettingsClassName,
         L"إعدادات SwiftShot",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         sx, sy, physW, physH,
         owner, nullptr, hInst, this);
     if (!_hwnd) {
@@ -199,7 +201,9 @@ bool SettingsWindow::Show(HWND owner) {
         SetWindowPos(_hwnd, nullptr, nsx, nsy, scaledW, scaledH, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    // Native rounded corners on Windows 11.
+    // Dark mode and native rounded corners on Windows 11.
+    const DWORD darkMode = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(_hwnd, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
 
@@ -222,8 +226,10 @@ bool SettingsWindow::Show(HWND owner) {
     }
 
     UpdateChildControls();
+    Render();
+    ShowWindow(_hwnd, SW_SHOW);
+    UpdateWindow(_hwnd);
     SetForegroundWindow(_hwnd);
-    InvalidateRect(_hwnd, nullptr, FALSE);
     return true;
 }
 
@@ -282,6 +288,13 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (!_rt) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                RECT rc{};
+                GetClientRect(_hwnd, &rc);
+                static HBRUSH s_eraseBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+                FillRect(hdc, &rc, s_eraseBrush);
+            }
             return 1;
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wParam);

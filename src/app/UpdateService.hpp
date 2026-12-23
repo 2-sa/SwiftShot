@@ -23,7 +23,7 @@ struct UpdateCheckResult {
 class UpdateService {
 public:
     static constexpr const char* LatestReleaseApiUrl =
-        "https://api.github.com/repos/2-sa/SnapZero/releases/latest";
+        "https://api.github.com/repos/2-sa/SwiftShot/releases/latest";
     static constexpr const char* InstallerAssetName = "SwiftShot-Setup.exe";
     static constexpr const char* LegacyInstallerAssetName = "SnapZero-Setup.exe";
     static constexpr const char* ChecksumsAssetName = "SHA256SUMS.txt";
