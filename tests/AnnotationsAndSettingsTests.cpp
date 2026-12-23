@@ -82,14 +82,15 @@ SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     const AppSettings def = store.Load();
     ASSERT_EQ(def.hotkeyVirtualKey, static_cast<uint32_t>(0x2C));
     ASSERT_EQ(def.defaultFormat, ImageFormat::Png);
+    ASSERT_TRUE(def.startWithWindows);
 
-    // Round-trip including Arabic directory name.
+    // Round-trip including Arabic directory name and disabling startWithWindows.
     AppSettings saved = def;
     saved.hotkeyModifiers = 0x0002 | 0x0004;
     saved.hotkeyVirtualKey = 'S';
     saved.saveDirectory = L"C:\\Users\\Test\\صور\\SnapZero";
     saved.defaultFormat = ImageFormat::Jpg;
-    saved.startWithWindows = true;
+    saved.startWithWindows = false;
     saved.defaultColorHex = "#5865F2";
     ASSERT_TRUE(store.Save(saved));
 
@@ -98,7 +99,7 @@ SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     ASSERT_EQ(loaded.hotkeyVirtualKey, saved.hotkeyVirtualKey);
     ASSERT_EQ(loaded.saveDirectory, saved.saveDirectory);
     ASSERT_EQ(loaded.defaultFormat, ImageFormat::Jpg);
-    ASSERT_TRUE(loaded.startWithWindows);
+    ASSERT_FALSE(loaded.startWithWindows);
     ASSERT_EQ(loaded.defaultColorHex, std::string("#5865F2"));
 
     // Corrupt file falls back gracefully without throwing.

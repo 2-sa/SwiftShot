@@ -334,6 +334,15 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
     if (progress) progress(94, L"تسجيل البرنامج في ويندوز...");
     RegisterUninstall(targetDir, exePath, uninstallerPath, hasUninstaller);
 
+    // Enable start with Windows by default (can be toggled off in Settings).
+    HKEY runKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &runKey, nullptr) == ERROR_SUCCESS && runKey) {
+        const std::wstring quoted = L"\"" + exePath + L"\"";
+        const DWORD bytes = static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t));
+        RegSetValueExW(runKey, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()), bytes);
+        RegCloseKey(runKey);
+    }
+
     if (progress) progress(100, L"اكتمل التثبيت!");
     result.success = true;
     result.installedExePath = exePath;

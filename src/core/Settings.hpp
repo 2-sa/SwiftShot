@@ -16,7 +16,7 @@ struct AppSettings {
     uint32_t hotkeyVirtualKey = 0x2C; // VK_SNAPSHOT (PrintScreen)
     std::wstring saveDirectory;
     ImageFormat defaultFormat = ImageFormat::Png;
-    bool startWithWindows = false;
+    bool startWithWindows = true;
     std::string defaultColorHex = "#FF2D2D";
 
     static AppSettings CreateDefault(std::wstring defaultSaveDirectory = {});
