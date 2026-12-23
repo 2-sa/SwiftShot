@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace snapzero::test {
+namespace swiftshot::test {
 
 struct TestCase {
     std::string name;
@@ -32,27 +32,27 @@ inline void Fail(const char* file, int line, const std::string& message) {
     throw std::runtime_error(oss.str());
 }
 
-} // namespace snapzero::test
+} // namespace swiftshot::test
 
-#define SNAPZERO_TEST_CONCAT_INNER(a, b) a##b
-#define SNAPZERO_TEST_CONCAT(a, b) SNAPZERO_TEST_CONCAT_INNER(a, b)
+#define SWIFTSHOT_TEST_CONCAT_INNER(a, b) a##b
+#define SWIFTSHOT_TEST_CONCAT(a, b) SWIFTSHOT_TEST_CONCAT_INNER(a, b)
 
-#define SNAPZERO_TEST(name) \
+#define SWIFTSHOT_TEST(name) \
     static void name(); \
-    static ::snapzero::test::Registrar SNAPZERO_TEST_CONCAT(reg_, name)(#name, name); \
+    static ::swiftshot::test::Registrar SWIFTSHOT_TEST_CONCAT(reg_, name)(#name, name); \
     static void name()
 
 #define ASSERT_TRUE(expr) \
     do { \
         if (!(expr)) { \
-            ::snapzero::test::Fail(__FILE__, __LINE__, "ASSERT_TRUE failed: " #expr); \
+            ::swiftshot::test::Fail(__FILE__, __LINE__, "ASSERT_TRUE failed: " #expr); \
         } \
     } while (false)
 
 #define ASSERT_FALSE(expr) \
     do { \
         if (expr) { \
-            ::snapzero::test::Fail(__FILE__, __LINE__, "ASSERT_FALSE failed: " #expr); \
+            ::swiftshot::test::Fail(__FILE__, __LINE__, "ASSERT_FALSE failed: " #expr); \
         } \
     } while (false)
 
@@ -63,13 +63,13 @@ inline void Fail(const char* file, int line, const std::string& message) {
         if (!(_a == _e)) { \
             std::ostringstream _oss; \
             _oss << "ASSERT_EQ failed: " #actual " != " #expected; \
-            ::snapzero::test::Fail(__FILE__, __LINE__, _oss.str()); \
+            ::swiftshot::test::Fail(__FILE__, __LINE__, _oss.str()); \
         } \
     } while (false)
 
-#ifdef SNAPZERO_TEST_MAIN
+#ifdef SWIFTSHOT_TEST_MAIN
 int main() {
-    const auto& cases = ::snapzero::test::Registry();
+    const auto& cases = ::swiftshot::test::Registry();
     int failed = 0;
     for (const auto& tc : cases) {
         try {

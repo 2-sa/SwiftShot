@@ -15,11 +15,11 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 
-constexpr wchar_t kTrayMenuClass[] = L"SnapZeroTrayPopupMenu";
+constexpr wchar_t kTrayMenuClass[] = L"SwiftShotTrayPopupMenu";
 constexpr int kMenuLogicalW = 168;
 constexpr int kMenuPad = 6;
 constexpr int kRowH = 30;
@@ -491,4 +491,4 @@ void TrayIconService::SetUpdateBusy(bool isBusy, const std::wstring& label) {
     _busyLabel = label;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

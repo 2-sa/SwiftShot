@@ -7,17 +7,17 @@
 #include <filesystem>
 #include <fstream>
 
-using snapzero::AnnotationItem;
-using snapzero::AppSettings;
-using snapzero::ColorRgba;
-using snapzero::ImageFormat;
-using snapzero::IntRect;
-using snapzero::SettingsStore;
-using snapzero::ToolKind;
-using snapzero::ToolbarPositioner;
-using snapzero::UndoRedoStack;
+using swiftshot::AnnotationItem;
+using swiftshot::AppSettings;
+using swiftshot::ColorRgba;
+using swiftshot::ImageFormat;
+using swiftshot::IntRect;
+using swiftshot::SettingsStore;
+using swiftshot::ToolKind;
+using swiftshot::ToolbarPositioner;
+using swiftshot::UndoRedoStack;
 
-SNAPZERO_TEST(ColorRgba_ParsesAndFormatsHex) {
+SWIFTSHOT_TEST(ColorRgba_ParsesAndFormatsHex) {
     const ColorRgba c = ColorRgba::FromHex("#5865F2");
     ASSERT_EQ(c.r, static_cast<uint8_t>(0x58));
     ASSERT_EQ(c.g, static_cast<uint8_t>(0x65));
@@ -27,7 +27,7 @@ SNAPZERO_TEST(ColorRgba_ParsesAndFormatsHex) {
     ASSERT_EQ(fb, c);
 }
 
-SNAPZERO_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
+SWIFTSHOT_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
     UndoRedoStack stack;
     ASSERT_FALSE(stack.CanUndo());
     ASSERT_FALSE(stack.CanRedo());
@@ -56,7 +56,7 @@ SNAPZERO_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
     ASSERT_EQ(stack.Items().back().tool, ToolKind::Rectangle);
 }
 
-SNAPZERO_TEST(ToolbarPositioner_PlacesBarsAndClampsNearEdges) {
+SWIFTSHOT_TEST(ToolbarPositioner_PlacesBarsAndClampsNearEdges) {
     const IntRect monitor{0, 0, 1920, 1080};
     const IntRect sel{400, 300, 500, 300};
     const auto layout = ToolbarPositioner::Compute(sel, monitor, 113, 38, 38, 303);
@@ -72,8 +72,8 @@ SNAPZERO_TEST(ToolbarPositioner_PlacesBarsAndClampsNearEdges) {
     ASSERT_TRUE(clamped.verticalRect.y >= monitor.y);
 }
 
-SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
-    const auto tmpDir = std::filesystem::temp_directory_path() / "snapzero_test_settings";
+SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "swiftshot_test_settings";
     std::filesystem::remove_all(tmpDir);
     const auto path = tmpDir / "settings.ini";
     SettingsStore store(path);
@@ -89,7 +89,7 @@ SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     AppSettings saved = def;
     saved.hotkeyModifiers = 0x0002 | 0x0004;
     saved.hotkeyVirtualKey = 'S';
-    saved.saveDirectory = L"C:\\Users\\Test\\صور\\SnapZero";
+    saved.saveDirectory = L"C:\\Users\\Test\\صور\\SwiftShot";
     saved.defaultFormat = ImageFormat::Jpg;
     saved.startWithWindows = false;
     saved.showNotifications = false;
@@ -117,8 +117,8 @@ SNAPZERO_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     std::filesystem::remove_all(tmpDir);
 }
 
-SNAPZERO_TEST(ToolbarPositioner_TrayMenuRespectsAllFourTaskbarEdges) {
-    using snapzero::TaskbarEdge;
+SWIFTSHOT_TEST(ToolbarPositioner_TrayMenuRespectsAllFourTaskbarEdges) {
+    using swiftshot::TaskbarEdge;
     constexpr int w = 168;
     constexpr int h = 178;
     constexpr int gap = 6;

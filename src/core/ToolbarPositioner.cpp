@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 int ClampCoord(int value, int minVal, int maxVal) noexcept {
@@ -93,4 +93,4 @@ IntRect ToolbarPositioner::ComputeTrayMenuRect(
     return IntRect{x, y, menuW, menuH};
 }
 
-} // namespace snapzero
+} // namespace swiftshot

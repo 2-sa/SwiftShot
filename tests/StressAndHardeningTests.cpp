@@ -6,16 +6,16 @@
 
 #include <string>
 
-using snapzero::AnnotationItem;
-using snapzero::GitHubReleaseParser;
-using snapzero::IntRect;
-using snapzero::PixelBuffer;
-using snapzero::PixelateFilter;
-using snapzero::ToolKind;
-using snapzero::UndoRedoStack;
-using snapzero::UpdateReleaseInfo;
+using swiftshot::AnnotationItem;
+using swiftshot::GitHubReleaseParser;
+using swiftshot::IntRect;
+using swiftshot::PixelBuffer;
+using swiftshot::PixelateFilter;
+using swiftshot::ToolKind;
+using swiftshot::UndoRedoStack;
+using swiftshot::UpdateReleaseInfo;
 
-SNAPZERO_TEST(Stress_PixelBufferClearFreesCapacity) {
+SWIFTSHOT_TEST(Stress_PixelBufferClearFreesCapacity) {
     for (int i = 0; i < 200; ++i) {
         PixelBuffer buf = PixelBuffer::Create(64, 64);
         ASSERT_FALSE(buf.empty());
@@ -31,12 +31,12 @@ SNAPZERO_TEST(Stress_PixelBufferClearFreesCapacity) {
     }
 }
 
-SNAPZERO_TEST(Stress_UndoRedoStackCyclesCleanly) {
+SWIFTSHOT_TEST(Stress_UndoRedoStackCyclesCleanly) {
     UndoRedoStack stack;
     for (int i = 0; i < 500; ++i) {
         AnnotationItem item;
         item.tool = ToolKind::Pen;
-        item.points.push_back(snapzero::PointF{static_cast<float>(i), static_cast<float>(i)});
+        item.points.push_back(swiftshot::PointF{static_cast<float>(i), static_cast<float>(i)});
         stack.Push(std::move(item));
     }
     ASSERT_EQ(stack.Items().size(), static_cast<size_t>(500));
@@ -50,7 +50,7 @@ SNAPZERO_TEST(Stress_UndoRedoStackCyclesCleanly) {
     ASSERT_EQ(stack.Items().size(), static_cast<size_t>(0));
 }
 
-SNAPZERO_TEST(Hardening_DeeplyNestedJsonReturnsFalseSafely) {
+SWIFTSHOT_TEST(Hardening_DeeplyNestedJsonReturnsFalseSafely) {
     std::string nested;
     for (int i = 0; i < 100; ++i) nested.push_back('[');
     for (int i = 0; i < 100; ++i) nested.push_back(']');
@@ -58,7 +58,7 @@ SNAPZERO_TEST(Hardening_DeeplyNestedJsonReturnsFalseSafely) {
     ASSERT_FALSE(GitHubReleaseParser::TryParseLatestRelease(nested, out));
 }
 
-SNAPZERO_TEST(Hardening_ExcessivePixelBufferDimensionsReturnEmpty) {
+SWIFTSHOT_TEST(Hardening_ExcessivePixelBufferDimensionsReturnEmpty) {
     PixelBuffer huge = PixelBuffer::Create(100000, 100000);
     ASSERT_TRUE(huge.empty());
     PixelBuffer neg = PixelBuffer::Create(-10, 100);

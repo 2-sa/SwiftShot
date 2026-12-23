@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 enum class ImageFormat {
     Png,
@@ -38,4 +38,4 @@ private:
 std::string WideToUtf8(std::wstring_view wide);
 std::wstring Utf8ToWide(std::string_view utf8);
 
-} // namespace snapzero
+} // namespace swiftshot

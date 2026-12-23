@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 enum class UpdateCheckStatus {
     UpToDate,
@@ -25,7 +25,6 @@ public:
     static constexpr const char* LatestReleaseApiUrl =
         "https://api.github.com/repos/2-sa/SwiftShot/releases/latest";
     static constexpr const char* InstallerAssetName = "SwiftShot-Setup.exe";
-    static constexpr const char* LegacyInstallerAssetName = "SnapZero-Setup.exe";
     static constexpr const char* ChecksumsAssetName = "SHA256SUMS.txt";
 
     UpdateService();
@@ -45,4 +44,4 @@ private:
     SemVer _currentVersion{};
 };
 
-} // namespace snapzero
+} // namespace swiftshot

@@ -2,12 +2,11 @@
 
 #include <Windows.h>
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kValueName[] = L"SwiftShot";
-constexpr wchar_t kLegacyValueName[] = L"SnapZero";
 } // namespace
 
 bool StartupRegistryService::SetEnabled(bool enabled, const std::wstring& exePath) {
@@ -17,9 +16,6 @@ bool StartupRegistryService::SetEnabled(bool enabled, const std::wstring& exePat
     if (rc != ERROR_SUCCESS || !key) {
         return false;
     }
-
-    // Clean up legacy SnapZero startup entry to avoid duplicate launches.
-    RegDeleteValueW(key, kLegacyValueName);
 
     bool ok = false;
     if (enabled && !exePath.empty()) {
@@ -49,4 +45,4 @@ bool StartupRegistryService::IsEnabled() {
     return exists;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

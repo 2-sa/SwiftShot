@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace snapzero {
+namespace swiftshot {
 
 // BGRA32 pixel buffer (4 bytes per pixel, top-down rows).
 struct PixelBuffer {
@@ -26,4 +26,4 @@ public:
     static void ApplyInPlace(PixelBuffer& buffer, const IntRect& region, int blockSize = 10) noexcept;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

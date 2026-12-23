@@ -2,7 +2,7 @@
 
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 class StartupRegistryService {
 public:
@@ -10,4 +10,4 @@ public:
     static bool IsEnabled();
 };
 
-} // namespace snapzero
+} // namespace swiftshot

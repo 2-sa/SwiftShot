@@ -1,11 +1,11 @@
 #include <Windows.h>
 #include "Resource.h"
 
-IDI_SNAPZERO ICON "../../assets/SnapZero.ico"
+IDI_SWIFTSHOT ICON "../../assets/SwiftShot.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION SNAPZERO_VERSION_MAJOR,SNAPZERO_VERSION_MINOR,SNAPZERO_VERSION_PATCH,0
- PRODUCTVERSION SNAPZERO_VERSION_MAJOR,SNAPZERO_VERSION_MINOR,SNAPZERO_VERSION_PATCH,0
+ FILEVERSION SWIFTSHOT_VERSION_MAJOR,SWIFTSHOT_VERSION_MINOR,SWIFTSHOT_VERSION_PATCH,0
+ PRODUCTVERSION SWIFTSHOT_VERSION_MAJOR,SWIFTSHOT_VERSION_MINOR,SWIFTSHOT_VERSION_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SwiftShot"
             VALUE "FileDescription", "SwiftShot Offline Screenshot Tool"
-            VALUE "FileVersion", SNAPZERO_VERSION_STR
+            VALUE "FileVersion", SWIFTSHOT_VERSION_STR
             VALUE "InternalName", "SwiftShot.exe"
             VALUE "OriginalFilename", "SwiftShot.exe"
             VALUE "ProductName", "SwiftShot"
-            VALUE "ProductVersion", SNAPZERO_VERSION_STR
+            VALUE "ProductVersion", SWIFTSHOT_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

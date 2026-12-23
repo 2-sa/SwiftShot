@@ -1,3 +1,3 @@
 #pragma once
 
-#define IDI_SNAPZERO 101
+#define IDI_SWIFTSHOT 101

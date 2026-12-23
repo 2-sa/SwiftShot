@@ -5,7 +5,7 @@
 
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 class TrayIconService {
 public:
@@ -48,4 +48,4 @@ private:
     std::wstring _busyLabel;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

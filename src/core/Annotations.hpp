@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-namespace snapzero {
+namespace swiftshot {
 
 enum class ToolKind {
     Pen,
@@ -61,4 +61,4 @@ private:
     std::vector<AnnotationItem> _redo;
 };
 
-} // namespace snapzero
+} // namespace swiftshot

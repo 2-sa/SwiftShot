@@ -13,7 +13,7 @@
 #include <fstream>
 #include <vector>
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 
@@ -361,9 +361,9 @@ const ReleaseAssetInfo* FindAsset(const UpdateReleaseInfo& release, const char* 
 
 UpdateService::UpdateService() {
     _currentVersion = SemVer{
-        SNAPZERO_VERSION_MAJOR,
-        SNAPZERO_VERSION_MINOR,
-        SNAPZERO_VERSION_PATCH,
+        SWIFTSHOT_VERSION_MAJOR,
+        SWIFTSHOT_VERSION_MINOR,
+        SWIFTSHOT_VERSION_PATCH,
     };
 }
 
@@ -399,11 +399,6 @@ bool UpdateService::DownloadAndVerifyInstaller(
     outError.clear();
 
     const ReleaseAssetInfo* installerAsset = FindAsset(release, InstallerAssetName);
-    const char* selectedAssetName = InstallerAssetName;
-    if (!installerAsset) {
-        installerAsset = FindAsset(release, LegacyInstallerAssetName);
-        selectedAssetName = LegacyInstallerAssetName;
-    }
     const ReleaseAssetInfo* sumsAsset = FindAsset(release, ChecksumsAssetName);
     if (!installerAsset || !sumsAsset) {
         outError = L"ملفات الإصدار أو التحقق ناقصة.";
@@ -417,7 +412,7 @@ bool UpdateService::DownloadAndVerifyInstaller(
     }
 
     std::string expectedSha;
-    if (!GitHubReleaseParser::TryFindExpectedSha256(sumsText, selectedAssetName, expectedSha)) {
+    if (!GitHubReleaseParser::TryFindExpectedSha256(sumsText, InstallerAssetName, expectedSha)) {
         outError = L"تعذّر إيجاد بصمة التحقق لهذا الإصدار.";
         return false;
     }
@@ -428,7 +423,7 @@ bool UpdateService::DownloadAndVerifyInstaller(
         outError = L"تعذّر الوصول لمجلد الملفات المؤقتة.";
         return false;
     }
-    const auto tempDir = baseTemp / "SnapZeroUpdates";
+    const auto tempDir = baseTemp / "SwiftShotUpdates";
     std::filesystem::create_directories(tempDir, ec);
 
     // Clean stale update installers so temp storage never accumulates.
@@ -439,7 +434,7 @@ bool UpdateService::DownloadAndVerifyInstaller(
         }
     }
 
-    const std::wstring destPath = (tempDir / (release.tagName + "-SnapZero-Setup.exe")).wstring();
+    const std::wstring destPath = (tempDir / (release.tagName + "-SwiftShot-Setup.exe")).wstring();
 
     if (!HttpDownloadToFile(installerAsset->downloadUrl, ua, destPath, onProgress, outError)) {
         return false;
@@ -467,4 +462,4 @@ bool UpdateService::LaunchInstaller(const std::wstring& installerPath) const {
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

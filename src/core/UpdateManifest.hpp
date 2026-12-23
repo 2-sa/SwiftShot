@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-namespace snapzero {
+namespace swiftshot {
 
 struct SemVer {
     int major = 0;
@@ -42,4 +42,4 @@ public:
         std::string& outHexLower);
 };
 
-} // namespace snapzero
+} // namespace swiftshot

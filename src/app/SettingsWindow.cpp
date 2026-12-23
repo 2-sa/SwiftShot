@@ -10,11 +10,11 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 
-constexpr wchar_t kSettingsClassName[] = L"SnapZeroSettingsWindow";
+constexpr wchar_t kSettingsClassName[] = L"SwiftShotSettingsWindow";
 constexpr int kWinW = 420;
 constexpr int kWinH = 334;
 
@@ -814,4 +814,4 @@ std::wstring SettingsWindow::FormatHotkey(uint32_t mods, uint32_t vk) {
     return s + L"Key " + std::to_wstring(vk);
 }
 
-} // namespace snapzero
+} // namespace swiftshot

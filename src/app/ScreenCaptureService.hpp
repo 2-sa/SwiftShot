@@ -3,11 +3,11 @@
 #include "core/Geometry.hpp"
 #include "core/Imaging.hpp"
 
-namespace snapzero {
+namespace swiftshot {
 
 class ScreenCaptureService {
 public:
     static bool CaptureVirtualScreen(IntRect& outBounds, PixelBuffer& outBuffer);
 };
 
-} // namespace snapzero
+} // namespace swiftshot

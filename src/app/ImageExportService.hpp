@@ -6,7 +6,7 @@
 #include <Windows.h>
 #include <string>
 
-namespace snapzero {
+namespace swiftshot {
 
 class ImageExportService {
 public:
@@ -15,4 +15,4 @@ public:
     static std::wstring BuildDefaultFileName(ImageFormat format);
 };
 
-} // namespace snapzero
+} // namespace swiftshot

@@ -2,7 +2,7 @@
 
 #include <Windows.h>
 
-namespace snapzero {
+namespace swiftshot {
 
 bool ScreenCaptureService::CaptureVirtualScreen(IntRect& outBounds, PixelBuffer& outBuffer) {
     outBounds = IntRect{};
@@ -70,4 +70,4 @@ bool ScreenCaptureService::CaptureVirtualScreen(IntRect& outBounds, PixelBuffer&
     return true;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

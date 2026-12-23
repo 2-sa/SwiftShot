@@ -1,6 +1,6 @@
 #include "app/GlobalHotkeyService.hpp"
 
-namespace snapzero {
+namespace swiftshot {
 
 GlobalHotkeyService::~GlobalHotkeyService() {
     Unregister();
@@ -24,4 +24,4 @@ void GlobalHotkeyService::Unregister() {
     _hwnd = nullptr;
 }
 
-} // namespace snapzero
+} // namespace swiftshot

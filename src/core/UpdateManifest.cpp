@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <unordered_map>
 
-namespace snapzero {
+namespace swiftshot {
 
 namespace {
 
@@ -497,4 +497,4 @@ bool GitHubReleaseParser::TryFindExpectedSha256(
     return false;
 }
 
-} // namespace snapzero
+} // namespace swiftshot
