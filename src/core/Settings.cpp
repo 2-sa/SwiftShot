@@ -42,11 +42,11 @@ namespace {
 std::wstring GetDefaultPicturesSnapZero() {
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &rawPath)) && rawPath != nullptr) {
-        std::wstring result = std::wstring(rawPath) + L"\\SnapZero";
+        std::wstring result = std::wstring(rawPath) + L"\\SwiftShot";
         CoTaskMemFree(rawPath);
         return result;
     }
-    return L"C:\\Pictures\\SnapZero";
+    return L"C:\\Pictures\\SwiftShot";
 }
 
 std::string Trim(std::string_view sv) {

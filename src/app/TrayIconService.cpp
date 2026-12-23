@@ -269,7 +269,7 @@ bool TrayIconService::Create(HWND hwnd, HICON icon) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = CallbackMessage;
     nid.hIcon = icon;
-    wcscpy_s(nid.szTip, L"SnapZero (Offline)");
+    wcsncpy_s(nid.szTip, _tooltip.c_str(), _TRUNCATE);
 
     _added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     return _added;
@@ -287,9 +287,23 @@ bool TrayIconService::Recreate() {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = CallbackMessage;
     nid.hIcon = _icon;
-    wcscpy_s(nid.szTip, L"SnapZero (Offline)");
+    wcsncpy_s(nid.szTip, _tooltip.c_str(), _TRUNCATE);
     _added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     return _added;
+}
+
+void TrayIconService::SetTooltip(const std::wstring& tooltip) {
+    _tooltip = tooltip.empty() ? L"SwiftShot" : tooltip;
+    if (!_added || !_hwnd) {
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = _hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    wcsncpy_s(nid.szTip, _tooltip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 void TrayIconService::CloseMenu() {

@@ -16,12 +16,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "SnapZero"
-            VALUE "FileDescription", "SnapZero Setup"
+            VALUE "CompanyName", "SwiftShot"
+            VALUE "FileDescription", "SwiftShot Setup"
             VALUE "FileVersion", SNAPZERO_VERSION_STR
-            VALUE "InternalName", "SnapZero-Setup.exe"
-            VALUE "OriginalFilename", "SnapZero-Setup.exe"
-            VALUE "ProductName", "SnapZero Setup"
+            VALUE "InternalName", "SwiftShot-Setup.exe"
+            VALUE "OriginalFilename", "SwiftShot-Setup.exe"
+            VALUE "ProductName", "SwiftShot Setup"
             VALUE "ProductVersion", SNAPZERO_VERSION_STR
         END
     END

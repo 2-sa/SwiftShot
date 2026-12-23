@@ -17,12 +17,16 @@ namespace snapzero::installer {
 
 namespace {
 
-constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnapZero";
+constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SwiftShot";
+constexpr wchar_t kLegacyUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnapZero";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"SnapZero";
-constexpr wchar_t kAppExeName[] = L"SnapZero.exe";
-constexpr wchar_t kUninstallExeName[] = L"SnapZero-Uninstall.exe";
-constexpr wchar_t kShortcutName[] = L"SnapZero.lnk";
+constexpr wchar_t kRunValueName[] = L"SwiftShot";
+constexpr wchar_t kLegacyRunValueName[] = L"SnapZero";
+constexpr wchar_t kAppExeName[] = L"SwiftShot.exe";
+constexpr wchar_t kLegacyAppExeName[] = L"SnapZero.exe";
+constexpr wchar_t kUninstallExeName[] = L"SwiftShot-Uninstall.exe";
+constexpr wchar_t kShortcutName[] = L"SwiftShot.lnk";
+constexpr wchar_t kLegacyShortcutName[] = L"SnapZero.lnk";
 
 std::wstring GetCurrentExePath() {
     wchar_t buf[MAX_PATH]{};
@@ -65,7 +69,8 @@ void StopRunningSnapZero() {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (pe.th32ProcessID != selfPid && _wcsicmp(pe.szExeFile, kAppExeName) == 0) {
+            if (pe.th32ProcessID != selfPid &&
+                (_wcsicmp(pe.szExeFile, kAppExeName) == 0 || _wcsicmp(pe.szExeFile, kLegacyAppExeName) == 0)) {
                 pids.push_back(pe.th32ProcessID);
             }
         } while (Process32NextW(snap, &pe));
@@ -182,7 +187,7 @@ void TryCreateShortcut(const std::wstring& lnkPath, const std::wstring& targetEx
         link->SetPath(targetExe.c_str());
         link->SetWorkingDirectory(workDir.c_str());
         link->SetIconLocation(targetExe.c_str(), 0);
-        link->SetDescription(L"SnapZero — Offline Screenshot Tool");
+        link->SetDescription(L"SwiftShot — Offline Screenshot Tool");
 
         IPersistFile* pf = nullptr;
         if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf))) && pf) {
@@ -235,9 +240,9 @@ void RegisterUninstall(
         RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
     };
 
-    setStr(L"DisplayName", L"SnapZero");
+    setStr(L"DisplayName", L"SwiftShot");
     setStr(L"DisplayVersion", SNAPZERO_VERSION_WIDE);
-    setStr(L"Publisher", L"SnapZero");
+    setStr(L"Publisher", L"SwiftShot");
     setStr(L"InstallLocation", installDir);
     setStr(L"DisplayIcon", exePath);
     setStr(L"UninstallString", L"\"" + uninstallerPath + L"\" --uninstall");
@@ -272,11 +277,11 @@ std::wstring ResolveInstalledDir() {
 std::wstring InstallEngine::DefaultInstallDirectory() {
     PWSTR raw = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
-        std::wstring path = std::wstring(raw) + L"\\Programs\\SnapZero";
+        std::wstring path = std::wstring(raw) + L"\\Programs\\SwiftShot";
         CoTaskMemFree(raw);
         return path;
     }
-    return L"C:\\Programs\\SnapZero";
+    return L"C:\\Programs\\SwiftShot";
 }
 
 InstallResult InstallEngine::Install(const ProgressFn& progress) {
@@ -297,7 +302,7 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
         return result;
     }
 
-    if (progress) progress(35, L"استخراج ملفات SnapZero...");
+    if (progress) progress(35, L"استخراج ملفات SwiftShot...");
     std::wstring err;
     if (!ExtractEmbeddedPayload(tmpPath, err)) {
         result.stepLabel = L"استخراج ملفات البرنامج";
@@ -330,13 +335,26 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
 
     if (progress) progress(85, L"إنشاء الاختصار...");
     TryCreateShortcut(GetStartMenuShortcutPath(), exePath, targetDir);
+    // Clean up legacy SnapZero shortcuts.
+    PWSTR progRaw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &progRaw)) && progRaw) {
+        std::filesystem::remove(std::wstring(progRaw) + L"\\" + kLegacyShortcutName, ec);
+        CoTaskMemFree(progRaw);
+    }
+    PWSTR deskRaw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskRaw)) && deskRaw) {
+        std::filesystem::remove(std::wstring(deskRaw) + L"\\" + kLegacyShortcutName, ec);
+        CoTaskMemFree(deskRaw);
+    }
 
     if (progress) progress(94, L"تسجيل البرنامج في ويندوز...");
     RegisterUninstall(targetDir, exePath, uninstallerPath, hasUninstaller);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kLegacyUninstallKey);
 
     // Enable start with Windows by default (can be toggled off in Settings).
     HKEY runKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &runKey, nullptr) == ERROR_SUCCESS && runKey) {
+        RegDeleteValueW(runKey, kLegacyRunValueName);
         const std::wstring quoted = L"\"" + exePath + L"\"";
         const DWORD bytes = static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t));
         RegSetValueExW(runKey, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()), bytes);
@@ -353,7 +371,7 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     InstallResult result;
     const std::wstring installDir = ResolveInstalledDir();
 
-    if (progress) progress(20, L"إغلاق SnapZero...");
+    if (progress) progress(20, L"إغلاق SwiftShot...");
     StopRunningSnapZero();
 
     if (progress) progress(45, L"حذف الاختصارات...");
@@ -367,18 +385,22 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     HKEY runKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &runKey) == ERROR_SUCCESS && runKey) {
         RegDeleteValueW(runKey, kRunValueName);
+        RegDeleteValueW(runKey, kLegacyRunValueName);
         RegCloseKey(runKey);
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kLegacyUninstallKey);
 
     if (progress) progress(85, L"حذف الملفات...");
     std::filesystem::remove(installDir + L"\\" + kAppExeName, ec);
+    std::filesystem::remove(installDir + L"\\" + kLegacyAppExeName, ec);
 
     // Validate installDir before passing to cmd.exe for delayed removal.
     const std::filesystem::path dirPath(installDir);
     const bool safeDir = !installDir.empty()
         && installDir.find(L'"') == std::wstring::npos
-        && _wcsicmp(dirPath.filename().c_str(), L"SnapZero") == 0;
+        && (_wcsicmp(dirPath.filename().c_str(), L"SwiftShot") == 0
+            || _wcsicmp(dirPath.filename().c_str(), L"SnapZero") == 0);
     if (safeDir) {
         std::wstring cmdLine = L"cmd.exe /c for /l %i in (1,1,10) do (rmdir /s /q \""
             + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0)";
@@ -393,7 +415,7 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
         }
     }
 
-    if (progress) progress(100, L"أُزيل SnapZero بنجاح.");
+    if (progress) progress(100, L"أُزيل SwiftShot بنجاح.");
     result.success = true;
     return result;
 }

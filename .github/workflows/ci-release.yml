@@ -36,10 +36,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path publish | Out-Null
-          Copy-Item "build/Release/SnapZero-Setup.exe" "publish/SnapZero-Setup.exe" -Force
+          Copy-Item "build/Release/SnapZero-Setup.exe" "publish/SwiftShot-Setup.exe" -Force
 
-          $setupHash = (Get-FileHash -Path "publish/SnapZero-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $checksums = "$setupHash  SnapZero-Setup.exe`n"
+          $setupHash = (Get-FileHash -Path "publish/SwiftShot-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksums = "$setupHash  SwiftShot-Setup.exe`n"
           Set-Content -Path "publish/SHA256SUMS.txt" -Value $checksums -NoNewline -Encoding ascii
 
           Get-ChildItem publish | Format-Table Name, Length
@@ -56,5 +56,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            publish/SnapZero-Setup.exe
+            publish/SwiftShot-Setup.exe
             publish/SHA256SUMS.txt

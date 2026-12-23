@@ -138,7 +138,7 @@ void RenderSplash(SplashState& s) {
     const float titleY = s.uninstallMode ? 36.0f : 126.0f;
     s.brush->SetColor(Hex(0xF2F3F5));
     if (s.titleFmt) {
-        s.rt->DrawTextW(L"SnapZero", 8, s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
+        s.rt->DrawTextW(L"SwiftShot", 8, s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
     }
 
     const float statusY = titleY + 34.0f;
@@ -222,7 +222,7 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         InstallEngine::LaunchInstalledApp(r->installedExePath);
                     }
                     g_state->percent = 100;
-                    g_state->status = g_state->uninstallMode ? L"أُزيل SnapZero بنجاح." : L"اكتمل التثبيت!";
+                    g_state->status = g_state->uninstallMode ? L"أُزيل SwiftShot بنجاح." : L"اكتمل التثبيت!";
                     InvalidateRect(hwnd, nullptr, FALSE);
                     SetTimer(hwnd, 1, 600, nullptr);
                 } else {
@@ -258,9 +258,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     if (lpCmdLine && wcsstr(lpCmdLine, L"--uninstall") != nullptr) {
         state.uninstallMode = true;
         state.height = 200;
-        state.status = L"جارٍ إزالة SnapZero...";
+        state.status = L"جارٍ إزالة SwiftShot...";
     } else {
-        state.status = L"جارٍ تثبيت SnapZero...";
+        state.status = L"جارٍ تثبيت SwiftShot...";
     }
 
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, state.d2d.GetAddressOf());
@@ -309,7 +309,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     state.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_APPWINDOW,
         kClassName,
-        L"SnapZero Setup",
+        L"SwiftShot Setup",
         WS_POPUP | WS_VISIBLE,
         sx, sy, physW, physH,
         nullptr, nullptr, hInstance, nullptr);

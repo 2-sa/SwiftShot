@@ -206,7 +206,7 @@ std::wstring ImageExportService::BuildDefaultFileName(ImageFormat format) {
     std::swprintf(
         buf,
         sizeof(buf) / sizeof(buf[0]),
-        L"SnapZero_%04u-%02u-%02u_%02u-%02u-%02u.%s",
+        L"SwiftShot_%04u-%02u-%02u_%02u-%02u-%02u.%s",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext);
     return buf;
 }
