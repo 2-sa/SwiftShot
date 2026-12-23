@@ -26,7 +26,6 @@ ToolbarLayout ToolbarPositioner::Compute(
     int hx = selection.right() - hWidth;
     int hy = selection.bottom() + Gap;
     if (hy + hHeight > monitorBounds.bottom()) {
-        // Flip above selection if possible, otherwise tuck inside bottom edge.
         if (selection.y - Gap - hHeight >= monitorBounds.y) {
             hy = selection.y - Gap - hHeight;
         } else {
@@ -52,6 +51,46 @@ ToolbarLayout ToolbarPositioner::Compute(
     layout.verticalRect = IntRect{vx, vy, vWidth, vHeight};
 
     return layout;
+}
+
+IntRect ToolbarPositioner::ComputeTrayMenuRect(
+    int cursorX,
+    int cursorY,
+    const IntRect& workArea,
+    TaskbarEdge edge,
+    int menuW,
+    int menuH,
+    int gap) noexcept {
+    int x = cursorX;
+    int y = cursorY;
+
+    switch (edge) {
+        case TaskbarEdge::Right:
+            x = workArea.right() - menuW - gap;
+            y = cursorY - menuH / 2;
+            break;
+        case TaskbarEdge::Left:
+            x = workArea.x + gap;
+            y = cursorY - menuH / 2;
+            break;
+        case TaskbarEdge::Bottom:
+            x = cursorX - menuW / 2;
+            y = workArea.bottom() - menuH - gap;
+            break;
+        case TaskbarEdge::Top:
+            x = cursorX - menuW / 2;
+            y = workArea.y + gap;
+            break;
+        case TaskbarEdge::Unknown:
+        default:
+            x = cursorX - menuW;
+            y = cursorY - menuH;
+            break;
+    }
+
+    x = ClampCoord(x, workArea.x + gap, workArea.right() - menuW - gap);
+    y = ClampCoord(y, workArea.y + gap, workArea.bottom() - menuH - gap);
+    return IntRect{x, y, menuW, menuH};
 }
 
 } // namespace snapzero
