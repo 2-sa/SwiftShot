@@ -1223,11 +1223,17 @@ void OverlayWindow::ExecuteRedo() {
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
 
-void OverlayWindow::SelectFullScreen(bool toggleAllMonitors) {
+void OverlayWindow::SelectFullScreen(bool cycleClear) {
     const IntRect fullVirtual{0, 0, _virtualBounds.width, _virtualBounds.height};
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    HMONITOR hMon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    POINT refPt{};
+    if (_hasSelection && !_selection.empty() && !(_selection == fullVirtual)) {
+        refPt.x = _virtualBounds.x + _selection.x + _selection.width / 2;
+        refPt.y = _virtualBounds.y + _selection.y + _selection.height / 2;
+    } else {
+        GetCursorPos(&refPt);
+    }
+
+    HMONITOR hMon = MonitorFromPoint(refPt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     IntRect monitorRect = fullVirtual;
@@ -1240,12 +1246,32 @@ void OverlayWindow::SelectFullScreen(bool toggleAllMonitors) {
         }.Intersect(fullVirtual);
     }
 
-    if (toggleAllMonitors && _hasSelection && _selection == monitorRect && !(monitorRect == fullVirtual)) {
-        _selection = fullVirtual;
+    const bool hasMultiMonitor = !(monitorRect == fullVirtual);
+    auto clearToReselect = [&]() {
+        CancelInlineText();
+        _hasSelection = false;
+        _selection = IntRect{};
+        _activeTool.reset();
+        _colorPopoverOpen = false;
+        _undoStack.Clear();
+        _workingBuffer = _capture.DeepCopy();
+        RebuildCaptureBitmap();
+    };
+
+    if (cycleClear && _hasSelection && _selection == fullVirtual) {
+        clearToReselect();
+    } else if (cycleClear && _hasSelection && _selection == monitorRect) {
+        if (hasMultiMonitor) {
+            _selection = fullVirtual;
+            _hasSelection = true;
+        } else {
+            clearToReselect();
+        }
     } else {
         _selection = monitorRect;
+        _hasSelection = !_selection.empty();
     }
-    _hasSelection = !_selection.empty();
+
     UpdateToolbarRects();
     if (_hwnd) {
         InvalidateRect(_hwnd, nullptr, FALSE);
