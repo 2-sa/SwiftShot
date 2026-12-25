@@ -98,10 +98,7 @@ OverlayWindow::OverlayWindow(
 
 OverlayWindow::~OverlayWindow() {
     CloseSafely();
-    if (_penCursor) {
-        DestroyCursor(_penCursor);
-        _penCursor = nullptr;
-    }
+    _penCursor = nullptr;
     if (_textEditFont) {
         DeleteObject(_textEditFont);
         _textEditFont = nullptr;
@@ -113,39 +110,10 @@ OverlayWindow::~OverlayWindow() {
 }
 
 HCURSOR OverlayWindow::CreatePenCursor() {
-    // Simple crisp 32x32 diagonal pen cursor with tip at (2, 29).
-    uint8_t andMask[32 * 4]{};
-    uint8_t xorMask[32 * 4]{};
-    std::fill(std::begin(andMask), std::end(andMask), static_cast<uint8_t>(0xFF));
-
-    auto setPx = [&](int x, int y, bool white) {
-        if (x < 0 || x >= 32 || y < 0 || y >= 32) return;
-        const int byteIdx = y * 4 + (x / 8);
-        const uint8_t bit = static_cast<uint8_t>(0x80 >> (x % 8));
-        andMask[byteIdx] &= static_cast<uint8_t>(~bit);
-        if (white) {
-            xorMask[byteIdx] |= bit;
-        } else {
-            xorMask[byteIdx] &= static_cast<uint8_t>(~bit);
-        }
-    };
-
-    // Diagonal shaft from (2,29) to (18,13).
-    for (int i = 0; i <= 15; ++i) {
-        const int x = 2 + i;
-        const int y = 29 - i;
-        setPx(x, y, true);
-        setPx(x + 1, y, false);
-        setPx(x, y - 1, false);
-        setPx(x + 1, y - 1, true);
-        setPx(x + 2, y - 1, false);
-        setPx(x, y - 2, false);
-    }
-    // Tip pixel.
-    setPx(1, 30, false);
-    setPx(2, 29, true);
-
-    return CreateCursor(GetModuleHandleW(nullptr), 1, 30, 32, 32, andMask, xorMask);
+    // Use Windows' native top-left DPI-aware pen cursor (aero_pen / OCR_PEN).
+    HCURSOR hPen = static_cast<HCURSOR>(LoadImageW(
+        nullptr, MAKEINTRESOURCEW(32631), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE));
+    return hPen ? hPen : LoadCursorW(nullptr, IDC_ARROW);
 }
 
 D2D1_COLOR_F OverlayWindow::ToD2D(ColorRgba c, float alphaScale) {
@@ -1313,10 +1281,10 @@ void OverlayWindow::UpdateCursor(int x, int y) {
                 return;
             case ToolKind::Pen:
             case ToolKind::Highlighter:
-                SetCursor(_penCursor ? _penCursor : LoadCursorW(nullptr, IDC_CROSS));
+                SetCursor(_penCursor ? _penCursor : LoadCursorW(nullptr, IDC_ARROW));
                 return;
             default:
-                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 return;
         }
     }
