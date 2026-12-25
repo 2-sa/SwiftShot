@@ -620,10 +620,35 @@ void OverlayWindow::DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_R
     const float cy = (b.top + b.bottom) * 0.5f;
     _brush->SetColor(active ? HexColor(0xFFFFFF) : HexColor(0xDBDEE1));
     switch (index) {
-        case 0: // Pen
-            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 5, cy - 5), _brush.Get(), 2.0f, _roundStroke.Get());
-            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx - 7, cy + 7), _brush.Get(), 1.5f);
+        case 0: { // Pen (crisp vector pencil outline matching SnapLite)
+            bool drew = false;
+            if (_d2dFactory) {
+                ComPtr<ID2D1PathGeometry> geom;
+                if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&geom))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geom->Open(&sink))) {
+                        sink->BeginFigure(D2D1::Point2F(cx - 6.0f, cy + 6.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddLine(D2D1::Point2F(cx - 4.5f, cy + 2.2f));
+                        sink->AddLine(D2D1::Point2F(cx + 3.0f, cy - 5.3f));
+                        sink->AddLine(D2D1::Point2F(cx + 5.3f, cy - 3.0f));
+                        sink->AddLine(D2D1::Point2F(cx - 2.2f, cy + 4.5f));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if (SUCCEEDED(sink->Close())) {
+                            rt->DrawGeometry(geom.Get(), _brush.Get(), 1.5f, _roundStroke.Get());
+                            rt->DrawLine(
+                                D2D1::Point2F(cx + 1.3f, cy - 3.6f),
+                                D2D1::Point2F(cx + 3.6f, cy - 1.3f),
+                                _brush.Get(), 1.3f, _roundStroke.Get());
+                            drew = true;
+                        }
+                    }
+                }
+            }
+            if (!drew) {
+                rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 5, cy - 5), _brush.Get(), 2.0f, _roundStroke.Get());
+            }
             break;
+        }
         case 1: // Line
             rt->DrawLine(D2D1::Point2F(cx - 6, cy + 6), D2D1::Point2F(cx + 6, cy - 6), _brush.Get(), 1.8f, _roundStroke.Get());
             break;
