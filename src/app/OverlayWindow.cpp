@@ -176,7 +176,7 @@ bool OverlayWindow::Show() {
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kOverlayClassName,
         L"SwiftShot Overlay",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         _virtualBounds.x,
         _virtualBounds.y,
         _virtualBounds.width,
@@ -193,13 +193,14 @@ bool OverlayWindow::Show() {
     if (_initialFullScreen) {
         SelectFullScreen(false);
     }
+    Render();
     SetWindowPos(
         _hwnd, HWND_TOPMOST,
         _virtualBounds.x, _virtualBounds.y, _virtualBounds.width, _virtualBounds.height,
         SWP_SHOWWINDOW);
+    UpdateWindow(_hwnd);
     SetForegroundWindow(_hwnd);
     SetFocus(_hwnd);
-    InvalidateRect(_hwnd, nullptr, FALSE);
     return true;
 }
 
@@ -660,9 +661,45 @@ void OverlayWindow::DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_R
         case 3: // Rectangle
             rt->DrawRectangle(D2D1::RectF(cx - 6, cy - 5, cx + 6, cy + 5), _brush.Get(), 1.8f);
             break;
-        case 4: // Highlighter
-            rt->DrawLine(D2D1::Point2F(cx - 6, cy + 4), D2D1::Point2F(cx + 6, cy - 4), _brush.Get(), 5.0f, _roundStroke.Get());
+        case 4: { // Highlighter (crisp vector chisel-tip marker)
+            bool drew = false;
+            if (_d2dFactory) {
+                ComPtr<ID2D1PathGeometry> body;
+                ComPtr<ID2D1PathGeometry> tip;
+                if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&body)) &&
+                    SUCCEEDED(_d2dFactory->CreatePathGeometry(&tip))) {
+                    ComPtr<ID2D1GeometrySink> bs;
+                    ComPtr<ID2D1GeometrySink> ts;
+                    if (SUCCEEDED(body->Open(&bs)) && SUCCEEDED(tip->Open(&ts))) {
+                        bs->BeginFigure(D2D1::Point2F(cx - 3.5f, cy + 2.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        bs->AddLine(D2D1::Point2F(cx + 2.5f, cy - 5.5f));
+                        bs->AddLine(D2D1::Point2F(cx + 6.0f, cy - 2.0f));
+                        bs->AddLine(D2D1::Point2F(cx + 0.0f, cy + 6.0f));
+                        bs->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                        ts->BeginFigure(D2D1::Point2F(cx - 3.5f, cy + 2.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        ts->AddLine(D2D1::Point2F(cx - 6.0f, cy + 5.5f));
+                        ts->AddLine(D2D1::Point2F(cx - 3.0f, cy + 6.0f));
+                        ts->AddLine(D2D1::Point2F(cx + 0.0f, cy + 6.0f));
+                        ts->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                        if (SUCCEEDED(bs->Close()) && SUCCEEDED(ts->Close())) {
+                            rt->DrawGeometry(body.Get(), _brush.Get(), 1.4f, _roundStroke.Get());
+                            rt->DrawGeometry(tip.Get(), _brush.Get(), 1.4f, _roundStroke.Get());
+                            rt->DrawLine(
+                                D2D1::Point2F(cx - 6.5f, cy + 7.0f),
+                                D2D1::Point2F(cx + 3.5f, cy + 7.0f),
+                                _brush.Get(), 1.3f, _roundStroke.Get());
+                            drew = true;
+                        }
+                    }
+                }
+            }
+            if (!drew) {
+                rt->DrawLine(D2D1::Point2F(cx - 6, cy + 4), D2D1::Point2F(cx + 6, cy - 4), _brush.Get(), 5.0f, _roundStroke.Get());
+            }
             break;
+        }
         case 5: // Text
             rt->DrawLine(D2D1::Point2F(cx - 5, cy - 6), D2D1::Point2F(cx + 5, cy - 6), _brush.Get(), 1.8f);
             rt->DrawLine(D2D1::Point2F(cx, cy - 6), D2D1::Point2F(cx, cy + 6), _brush.Get(), 1.8f);

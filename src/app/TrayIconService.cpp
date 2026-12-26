@@ -51,6 +51,42 @@ struct TrayMenuState {
     ComPtr<IDWriteTextFormat> textFmt;
 };
 
+struct CachedMenuD2D {
+    ComPtr<ID2D1Factory> d2d;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IDWriteTextFormat> textFmt;
+};
+
+CachedMenuD2D g_menuCache;
+
+void EnsureMenuD2DCache() {
+    if (!g_menuCache.d2d) {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_menuCache.d2d.GetAddressOf());
+    }
+    if (!g_menuCache.dwrite) {
+        DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(g_menuCache.dwrite.GetAddressOf()));
+    }
+    if (g_menuCache.dwrite && !g_menuCache.textFmt) {
+        g_menuCache.dwrite->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &g_menuCache.textFmt);
+        if (g_menuCache.textFmt) {
+            g_menuCache.textFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            g_menuCache.textFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_menuCache.textFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+}
+
+void ResetMenuD2DCache() {
+    g_menuCache.textFmt.Reset();
+    g_menuCache.dwrite.Reset();
+    g_menuCache.d2d.Reset();
+}
+
 D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
     return D2D1::ColorF(
         static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
@@ -332,6 +368,7 @@ void TrayIconService::Destroy() {
     _added = false;
     _hwnd = nullptr;
     _icon = nullptr;
+    ResetMenuD2DCache();
 }
 
 void TrayIconService::ShowMenu() {
@@ -387,21 +424,10 @@ void TrayIconService::ShowMenu() {
     state->items.push_back(MenuItemDef{0, L"", true, false, false, false});
     state->items.push_back(MenuItemDef{CmdExit, L"خروج", false, true, true, false});
 
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, state->d2d.GetAddressOf());
-    DWriteCreateFactory(
-        DWRITE_FACTORY_TYPE_SHARED,
-        __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(state->dwrite.GetAddressOf()));
-    if (state->dwrite) {
-        state->dwrite->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &state->textFmt);
-        if (state->textFmt) {
-            state->textFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
-            state->textFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            state->textFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-    }
+    EnsureMenuD2DCache();
+    state->d2d = g_menuCache.d2d;
+    state->dwrite = g_menuCache.dwrite;
+    state->textFmt = g_menuCache.textFmt;
 
     POINT cursor{};
     GetCursorPos(&cursor);
