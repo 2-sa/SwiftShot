@@ -27,6 +27,18 @@ SWIFTSHOT_TEST(ColorRgba_ParsesAndFormatsHex) {
     ASSERT_EQ(fb, c);
 }
 
+SWIFTSHOT_TEST(ColorRgba_HsvRoundTripAndPrimaries) {
+    const char* samples[] = {
+        "#FF0000", "#00FF00", "#0000FF", "#5865F2", "#FFFFFF", "#000000", "#808080"
+    };
+    for (const char* hex : samples) {
+        const ColorRgba orig = ColorRgba::FromHex(hex);
+        const auto hsv = orig.ToHsv();
+        const ColorRgba roundTrip = ColorRgba::FromHsv(hsv.h, hsv.s, hsv.v, orig.a);
+        ASSERT_EQ(roundTrip, orig);
+    }
+}
+
 SWIFTSHOT_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
     UndoRedoStack stack;
     ASSERT_FALSE(stack.CanUndo());

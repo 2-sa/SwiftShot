@@ -30,15 +30,45 @@ constexpr int kHorizBarH = kBtnSize + kBarPad * 2;        // 38
 constexpr int kHandleSize = 6;
 constexpr UINT kInlineEditId = 4001;
 
-constexpr std::array<ColorRgba, 8> kPalette = {
+constexpr int kPickerW = 236;
+constexpr int kPickerH = 258;
+constexpr int kSvX = 12;
+constexpr int kSvY = 12;
+constexpr int kSvW = 184;
+constexpr int kSvH = 140;
+constexpr int kHueX = 204;
+constexpr int kHueY = 12;
+constexpr int kHueW = 20;
+constexpr int kHueH = 140;
+constexpr int kSwatchStartX = 12;
+constexpr int kSwatchStartY = 162;
+constexpr int kSwatchW = 24;
+constexpr int kSwatchH = 20;
+constexpr int kSwatchGap = 3;
+constexpr int kOkBtnX = 156;
+constexpr int kOkBtnY = 216;
+constexpr int kOkBtnW = 68;
+constexpr int kOkBtnH = 28;
+
+constexpr std::array<ColorRgba, 16> kPalette = {
+    // Row 1
     ColorRgba{0xFF, 0x2D, 0x2D, 0xFF}, // Red
-    ColorRgba{0xFF, 0x95, 0x00, 0xFF}, // Orange
-    ColorRgba{0xFF, 0xCC, 0x00, 0xFF}, // Yellow
-    ColorRgba{0x23, 0xA5, 0x5A, 0xFF}, // Green
-    ColorRgba{0x00, 0xA8, 0xFC, 0xFF}, // Cyan
+    ColorRgba{0xFF, 0x7A, 0x00, 0xFF}, // Orange
+    ColorRgba{0xFF, 0xD6, 0x00, 0xFF}, // Yellow
+    ColorRgba{0x22, 0xC5, 0x5E, 0xFF}, // Green
+    ColorRgba{0x06, 0xB6, 0xD4, 0xFF}, // Cyan
+    ColorRgba{0x3B, 0x82, 0xF6, 0xFF}, // Blue
     ColorRgba{0x58, 0x65, 0xF2, 0xFF}, // Blurple
+    ColorRgba{0xA8, 0x55, 0xF7, 0xFF}, // Purple
+    // Row 2
+    ColorRgba{0xEC, 0x48, 0x99, 0xFF}, // Pink
+    ColorRgba{0x99, 0x1B, 0x1B, 0xFF}, // Dark Red
+    ColorRgba{0x15, 0x80, 0x3D, 0xFF}, // Dark Green
+    ColorRgba{0x1D, 0x4E, 0xD8, 0xFF}, // Dark Blue
     ColorRgba{0xFF, 0xFF, 0xFF, 0xFF}, // White
-    ColorRgba{0x11, 0x12, 0x14, 0xFF}, // Near-black
+    ColorRgba{0x94, 0x9B, 0xA4, 0xFF}, // Gray
+    ColorRgba{0x31, 0x33, 0x38, 0xFF}, // Slate
+    ColorRgba{0x00, 0x00, 0x00, 0xFF}, // Black
 };
 
 bool ContainsArabic(const std::wstring& s) {
@@ -93,6 +123,10 @@ OverlayWindow::OverlayWindow(
     , _onNotify(std::move(onNotify))
     , _activeColor(ColorRgba::FromHex(_settings.defaultColorHex))
     , _initialFullScreen(initialFullScreen) {
+    const auto hsv = _activeColor.ToHsv();
+    _pickerHue = hsv.h;
+    _pickerSat = hsv.s;
+    _pickerVal = hsv.v;
     _penCursor = CreatePenCursor();
 }
 
@@ -262,6 +296,9 @@ void OverlayWindow::RebuildCaptureBitmap() {
 }
 
 void OverlayWindow::DiscardDeviceResources() {
+    _svBitmap.Reset();
+    _hueBitmap.Reset();
+    _svBitmapHue = -1.0f;
     _captureBitmap.Reset();
     _brush.Reset();
     _rt.Reset();
@@ -400,15 +437,14 @@ void OverlayWindow::UpdateToolbarRects() {
     _horizontalBarRect = layout.horizontalRect;
     _verticalBarRect = layout.verticalRect;
 
-    const int popW = 4 * 26 + 10;
-    const int popH = 2 * 26 + 10;
-    int px = _verticalBarRect.x - popW - 6;
-    if (px < 6) {
+    int px = _verticalBarRect.x - kPickerW - 6;
+    if (px < monitorLocal.x + 6) {
         px = _verticalBarRect.right() + 6;
     }
-    int py = _verticalBarRect.y + kBarPad + 7 * kBtnSize - 8;
-    py = std::clamp(py, 6, std::max(6, _virtualBounds.height - popH - 6));
-    _colorPopoverRect = IntRect{px, py, popW, popH};
+    px = std::clamp(px, monitorLocal.x + 6, std::max(monitorLocal.x + 6, monitorLocal.right() - kPickerW - 6));
+    int py = _verticalBarRect.y + kBarPad + 7 * kBtnSize - 40;
+    py = std::clamp(py, monitorLocal.y + 6, std::max(monitorLocal.y + 6, monitorLocal.bottom() - kPickerH - 6));
+    _colorPopoverRect = IntRect{px, py, kPickerW, kPickerH};
 }
 
 void OverlayWindow::Render() {
@@ -598,21 +634,155 @@ void OverlayWindow::RenderToolbarHorizontal(const IntRect& rect) {
     }
 }
 
-void OverlayWindow::RenderColorPopover() {
-    const D2D1_RECT_F pop = ToRectF(_colorPopoverRect);
-    DrawRoundedFilled(_rt.Get(), _brush.Get(), pop, 8.0f, HexColor(0x1E1F22, 0.98f));
-    DrawRoundedBorder(_rt.Get(), _brush.Get(), pop, 8.0f, HexColor(0x313338), 1.0f);
+void OverlayWindow::EnsureColorPickerBitmaps() {
+    if (!_rt) return;
 
-    for (size_t i = 0; i < kPalette.size(); ++i) {
-        const int col = static_cast<int>(i % 4);
-        const int row = static_cast<int>(i / 4);
-        const float x = static_cast<float>(_colorPopoverRect.x + 5 + col * 26);
-        const float y = static_cast<float>(_colorPopoverRect.y + 5 + row * 26);
-        const D2D1_RECT_F sw = D2D1::RectF(x + 3, y + 3, x + 23, y + 23);
-        DrawRoundedFilled(_rt.Get(), _brush.Get(), sw, 4.0f, ToD2D(kPalette[i]));
-        if (kPalette[i] == _activeColor || _hoverColorIndex == static_cast<int>(i)) {
-            DrawRoundedBorder(_rt.Get(), _brush.Get(), sw, 4.0f, HexColor(0xF2F3F5), 1.6f);
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+
+    if (!_hueBitmap) {
+        constexpr UINT32 h = kHueH;
+        std::array<uint8_t, h * 4> pixels{};
+        for (UINT32 y = 0; y < h; ++y) {
+            const float hue = (static_cast<float>(y) / static_cast<float>(h - 1)) * 359.99f;
+            const ColorRgba c = ColorRgba::FromHsv(hue, 1.0f, 1.0f);
+            pixels[y * 4 + 0] = c.b;
+            pixels[y * 4 + 1] = c.g;
+            pixels[y * 4 + 2] = c.r;
+            pixels[y * 4 + 3] = 0xFF;
         }
+        _rt->CreateBitmap(D2D1::SizeU(1, h), pixels.data(), 4, props, &_hueBitmap);
+    }
+
+    if (!_svBitmap || std::fabs(_svBitmapHue - _pickerHue) > 0.01f) {
+        constexpr UINT32 size = 64;
+        std::vector<uint8_t> pixels(size * size * 4);
+        for (UINT32 y = 0; y < size; ++y) {
+            const float v = 1.0f - (static_cast<float>(y) / static_cast<float>(size - 1));
+            for (UINT32 x = 0; x < size; ++x) {
+                const float s = static_cast<float>(x) / static_cast<float>(size - 1);
+                const ColorRgba c = ColorRgba::FromHsv(_pickerHue, s, v);
+                const size_t off = (y * size + x) * 4;
+                pixels[off + 0] = c.b;
+                pixels[off + 1] = c.g;
+                pixels[off + 2] = c.r;
+                pixels[off + 3] = 0xFF;
+            }
+        }
+        _svBitmap.Reset();
+        if (SUCCEEDED(_rt->CreateBitmap(D2D1::SizeU(size, size), pixels.data(), size * 4, props, &_svBitmap))) {
+            _svBitmapHue = _pickerHue;
+        }
+    }
+}
+
+void OverlayWindow::UpdateColorFromSv(int x, int y) {
+    const float sx = static_cast<float>(_colorPopoverRect.x + kSvX);
+    const float sy = static_cast<float>(_colorPopoverRect.y + kSvY);
+    _pickerSat = std::clamp((static_cast<float>(x) - sx) / static_cast<float>(kSvW), 0.0f, 1.0f);
+    _pickerVal = 1.0f - std::clamp((static_cast<float>(y) - sy) / static_cast<float>(kSvH), 0.0f, 1.0f);
+    _activeColor = ColorRgba::FromHsv(_pickerHue, _pickerSat, _pickerVal);
+    if (_hwnd) {
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::UpdateColorFromHue(int y) {
+    const float hy = static_cast<float>(_colorPopoverRect.y + kHueY);
+    const float t = std::clamp((static_cast<float>(y) - hy) / static_cast<float>(kHueH), 0.0f, 1.0f);
+    _pickerHue = t * 359.99f;
+    _activeColor = ColorRgba::FromHsv(_pickerHue, _pickerSat, _pickerVal);
+    if (_hwnd) {
+        InvalidateRect(_hwnd, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::RenderColorPopover() {
+    EnsureColorPickerBitmaps();
+    const D2D1_RECT_F pop = ToRectF(_colorPopoverRect);
+    DrawRoundedFilled(_rt.Get(), _brush.Get(), pop, 10.0f, HexColor(0x1E1F22, 0.98f));
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), pop, 10.0f, HexColor(0x313338), 1.0f);
+
+    const float ox = static_cast<float>(_colorPopoverRect.x);
+    const float oy = static_cast<float>(_colorPopoverRect.y);
+
+    // 2D Saturation / Value gradient square.
+    const D2D1_RECT_F svRect = D2D1::RectF(ox + kSvX, oy + kSvY, ox + kSvX + kSvW, oy + kSvY + kSvH);
+    if (_svBitmap) {
+        _rt->DrawBitmap(_svBitmap.Get(), svRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    _brush->SetColor(HexColor(0x313338));
+    _rt->DrawRectangle(svRect, _brush.Get(), 1.0f);
+
+    const float rx = svRect.left + _pickerSat * static_cast<float>(kSvW);
+    const float ry = svRect.top + (1.0f - _pickerVal) * static_cast<float>(kSvH);
+    _brush->SetColor(HexColor(0x000000, 0.75f));
+    _rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rx, ry), 6.0f, 6.0f), _brush.Get(), 2.0f);
+    _brush->SetColor(HexColor(0xFFFFFF));
+    _rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rx, ry), 5.0f, 5.0f), _brush.Get(), 1.6f);
+
+    // Vertical Hue rainbow bar.
+    const D2D1_RECT_F hueRect = D2D1::RectF(ox + kHueX, oy + kHueY, ox + kHueX + kHueW, oy + kHueY + kHueH);
+    if (_hueBitmap) {
+        _rt->DrawBitmap(_hueBitmap.Get(), hueRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    _brush->SetColor(HexColor(0x313338));
+    _rt->DrawRectangle(hueRect, _brush.Get(), 1.0f);
+
+    const float hy = hueRect.top + (_pickerHue / 360.0f) * static_cast<float>(kHueH);
+    const D2D1_RECT_F hueBar = D2D1::RectF(hueRect.left - 2.0f, hy - 2.5f, hueRect.right + 2.0f, hy + 2.5f);
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), hueBar, 2.0f, HexColor(0xFFFFFF), 1.8f);
+
+    // 16 quick swatches (2 rows x 8 cols).
+    for (size_t i = 0; i < kPalette.size(); ++i) {
+        const int col = static_cast<int>(i % 8);
+        const int row = static_cast<int>(i / 8);
+        const float x = ox + kSwatchStartX + col * (kSwatchW + kSwatchGap);
+        const float y = oy + kSwatchStartY + row * (kSwatchH + kSwatchGap);
+        const D2D1_RECT_F sw = D2D1::RectF(x, y, x + kSwatchW, y + kSwatchH);
+        DrawRoundedFilled(_rt.Get(), _brush.Get(), sw, 3.0f, ToD2D(kPalette[i]));
+        if (kPalette[i] == _activeColor || _hoverColorIndex == static_cast<int>(i)) {
+            DrawRoundedBorder(_rt.Get(), _brush.Get(), sw, 3.0f, HexColor(0xF2F3F5), 1.6f);
+        } else {
+            DrawRoundedBorder(_rt.Get(), _brush.Get(), sw, 3.0f, HexColor(0x313338), 1.0f);
+        }
+    }
+
+    // Footer: selected color preview + live #RRGGBB + OK button.
+    const D2D1_RECT_F preview = D2D1::RectF(ox + 12.0f, oy + 216.0f, ox + 42.0f, oy + 244.0f);
+    DrawRoundedFilled(_rt.Get(), _brush.Get(), preview, 6.0f, ToD2D(_activeColor));
+    DrawRoundedBorder(_rt.Get(), _brush.Get(), preview, 6.0f, HexColor(0xF2F3F5), 1.2f);
+
+    if (_badgeFormat) {
+        const auto oldAlign = _badgeFormat->GetTextAlignment();
+        const auto oldPara = _badgeFormat->GetParagraphAlignment();
+        const auto oldDir = _badgeFormat->GetReadingDirection();
+
+        const std::string hexStr = _activeColor.ToHex();
+        const std::wstring hexW(hexStr.begin(), hexStr.end());
+        _badgeFormat->SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+        _badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        _badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        _brush->SetColor(HexColor(0xF2F3F5));
+        _rt->DrawTextW(
+            hexW.c_str(), static_cast<UINT32>(hexW.size()), _badgeFormat.Get(),
+            D2D1::RectF(ox + 50.0f, oy + 216.0f, ox + 146.0f, oy + 244.0f), _brush.Get());
+
+        const D2D1_RECT_F okBtn = D2D1::RectF(ox + kOkBtnX, oy + kOkBtnY, ox + kOkBtnX + kOkBtnW, oy + kOkBtnY + kOkBtnH);
+        DrawRoundedFilled(_rt.Get(), _brush.Get(), okBtn, 6.0f, HexColor(0x5865F2));
+        _badgeFormat->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+        _badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        _badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        _brush->SetColor(HexColor(0xFFFFFF));
+        _rt->DrawTextW(L"موافق", 5, _badgeFormat.Get(), okBtn, _brush.Get());
+
+        _badgeFormat->SetReadingDirection(oldDir);
+        _badgeFormat->SetTextAlignment(oldAlign);
+        _badgeFormat->SetParagraphAlignment(oldPara);
+    } else {
+        const D2D1_RECT_F okBtn = D2D1::RectF(ox + kOkBtnX, oy + kOkBtnY, ox + kOkBtnX + kOkBtnW, oy + kOkBtnY + kOkBtnH);
+        DrawRoundedFilled(_rt.Get(), _brush.Get(), okBtn, 6.0f, HexColor(0x5865F2));
     }
 }
 
@@ -889,11 +1059,18 @@ bool OverlayWindow::HitTestHorizontalBar(int x, int y, int& outIndex) const {
 }
 
 bool OverlayWindow::HitTestColorPopover(int x, int y, int& outIndex) const {
+    outIndex = -1;
     if (!_colorPopoverOpen || !_colorPopoverRect.Contains(x, y)) return false;
-    const int col = (x - (_colorPopoverRect.x + 5)) / 26;
-    const int row = (y - (_colorPopoverRect.y + 5)) / 26;
-    if (col < 0 || col >= 4 || row < 0 || row >= 2) return false;
-    outIndex = row * 4 + col;
+    const int lx = x - _colorPopoverRect.x - kSwatchStartX;
+    const int ly = y - _colorPopoverRect.y - kSwatchStartY;
+    if (lx < 0 || ly < 0) return false;
+    const int strideX = kSwatchW + kSwatchGap;
+    const int strideY = kSwatchH + kSwatchGap;
+    const int col = lx / strideX;
+    const int row = ly / strideY;
+    if (col < 0 || col >= 8 || row < 0 || row >= 2) return false;
+    if ((lx % strideX) >= kSwatchW || (ly % strideY) >= kSwatchH) return false;
+    outIndex = row * 8 + col;
     return outIndex >= 0 && outIndex < static_cast<int>(kPalette.size());
 }
 
@@ -997,14 +1174,36 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
     _lastMouse = POINT{x, y};
 
     int idx = -1;
-    if (_colorPopoverOpen && HitTestColorPopover(x, y, idx)) {
-        _activeColor = kPalette[static_cast<size_t>(idx)];
-        _colorPopoverOpen = false;
-        InvalidateRect(_hwnd, nullptr, FALSE);
-        return;
+    if (_colorPopoverOpen && _colorPopoverRect.Contains(x, y)) {
+        const IntRect svRect{_colorPopoverRect.x + kSvX, _colorPopoverRect.y + kSvY, kSvW, kSvH};
+        const IntRect hueRect{_colorPopoverRect.x + kHueX, _colorPopoverRect.y + kHueY, kHueW, kHueH};
+        const IntRect okRect{_colorPopoverRect.x + kOkBtnX, _colorPopoverRect.y + kOkBtnY, kOkBtnW, kOkBtnH};
+
+        if (svRect.Contains(x, y)) {
+            _draggingSv = true;
+            SetCapture(_hwnd);
+            UpdateColorFromSv(x, y);
+        } else if (hueRect.Contains(x, y)) {
+            _draggingHue = true;
+            SetCapture(_hwnd);
+            UpdateColorFromHue(y);
+        } else if (HitTestColorPopover(x, y, idx)) {
+            _activeColor = kPalette[static_cast<size_t>(idx)];
+            const auto hsv = _activeColor.ToHsv();
+            _pickerHue = hsv.h;
+            _pickerSat = hsv.s;
+            _pickerVal = hsv.v;
+            _colorPopoverOpen = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (okRect.Contains(x, y)) {
+            _colorPopoverOpen = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
+        return; // Always consume clicks inside the color picker.
     }
     if (_colorPopoverOpen) {
         _colorPopoverOpen = false;
+        InvalidateRect(_hwnd, nullptr, FALSE);
     }
 
     if (_hasSelection && _verticalBarRect.Contains(x, y)) {
@@ -1096,6 +1295,15 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
 void OverlayWindow::OnMouseMove(int x, int y) {
     _lastMouse = POINT{x, y};
 
+    if (_draggingSv) {
+        UpdateColorFromSv(x, y);
+        return;
+    }
+    if (_draggingHue) {
+        UpdateColorFromHue(y);
+        return;
+    }
+
     if (_isSelecting) {
         _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, x, y);
         _hasSelection = !_selection.empty();
@@ -1166,6 +1374,12 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
     (void)y;
     if (GetCapture() == _hwnd) {
         ReleaseCapture();
+    }
+
+    if (_draggingSv || _draggingHue) {
+        _draggingSv = false;
+        _draggingHue = false;
+        return;
     }
 
     if (_isSelecting) {
@@ -1311,11 +1525,17 @@ void OverlayWindow::SelectFullScreen(bool cycleClear) {
 void OverlayWindow::OnKeyDown(WPARAM vk) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (vk == VK_ESCAPE) {
-        if (_textEdit) {
+        if (_colorPopoverOpen) {
+            _colorPopoverOpen = false;
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        } else if (_textEdit) {
             CancelInlineText();
         } else {
             CloseSafely();
         }
+    } else if (vk == VK_RETURN && _colorPopoverOpen) {
+        _colorPopoverOpen = false;
+        InvalidateRect(_hwnd, nullptr, FALSE);
     } else if (ctrl && vk == 'A') {
         SelectFullScreen(true);
     } else if (ctrl && vk == 'Z') {
@@ -1331,7 +1551,7 @@ void OverlayWindow::OnKeyDown(WPARAM vk) {
 
 void OverlayWindow::UpdateCursor(int x, int y) {
     int dummy = -1;
-    if (_hasSelection && (HitTestVerticalBar(x, y, dummy) || HitTestHorizontalBar(x, y, dummy) || HitTestColorPopover(x, y, dummy))) {
+    if (_hasSelection && (HitTestVerticalBar(x, y, dummy) || HitTestHorizontalBar(x, y, dummy) || (_colorPopoverOpen && _colorPopoverRect.Contains(x, y)))) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return;
     }

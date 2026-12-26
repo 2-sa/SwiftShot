@@ -17,6 +17,12 @@ enum class ToolKind {
     Pixelate,
 };
 
+struct ColorHsv {
+    float h = 0.0f; // [0, 360)
+    float s = 1.0f; // [0, 1]
+    float v = 1.0f; // [0, 1]
+};
+
 struct ColorRgba {
     uint8_t r = 0xFF;
     uint8_t g = 0x2D;
@@ -24,6 +30,8 @@ struct ColorRgba {
     uint8_t a = 0xFF;
 
     static ColorRgba FromHex(std::string_view hex, ColorRgba fallback = ColorRgba{}) noexcept;
+    static ColorRgba FromHsv(float h, float s, float v, uint8_t a = 255) noexcept;
+    ColorHsv ToHsv() const noexcept;
     std::string ToHex() const;
     bool operator==(const ColorRgba& other) const noexcept;
 };
