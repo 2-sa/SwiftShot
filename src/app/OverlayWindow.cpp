@@ -1393,9 +1393,15 @@ void OverlayWindow::OnMouseMove(int x, int y) {
 void OverlayWindow::OnLButtonUp(int x, int y) {
     (void)x;
     (void)y;
-    if (GetCapture() == _hwnd) {
-        ReleaseCapture();
-    }
+    // Release capture AFTER committing state so WM_CAPTURECHANGED never cancels the finished stroke/selection.
+    struct CaptureReleaser {
+        HWND hwnd;
+        ~CaptureReleaser() {
+            if (hwnd && GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+        }
+    } releaseGuard{_hwnd};
 
     if (_draggingSv || _draggingHue) {
         _draggingSv = false;
