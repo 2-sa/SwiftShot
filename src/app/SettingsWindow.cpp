@@ -50,8 +50,9 @@ const D2D1_RECT_F kResetBtn   = Rc(16, 120, 142, 34);
 const D2D1_RECT_F kFmtPngCard = Rc(215, 120, 189, 70);
 const D2D1_RECT_F kFmtJpgCard = Rc(16, 120, 189, 70);
 
-const D2D1_RECT_F kUpdateCard = Rc(16, 104, 388, 66);
-const D2D1_RECT_F kUpdateBtn  = Rc(28, 122, 124, 30);
+const D2D1_RECT_F kUpdateCard    = Rc(16, 104, 388, 66);
+const D2D1_RECT_F kUpdateBtn     = Rc(28, 122, 124, 30);
+const D2D1_RECT_F kAutoUpdateRow = Rc(16, 180, 388, 40);
 
 const D2D1_RECT_F kSaveBtn    = Rc(16, 286, 84, 32);
 const D2D1_RECT_F kCancelBtn  = Rc(108, 286, 74, 32);
@@ -575,7 +576,18 @@ void SettingsWindow::Render() {
         const wchar_t* btnLabel = _updateBusy ? L"جارٍ العمل..." : (hasUpdate ? L"تحديث الآن" : L"التحقق من التحديثات");
         drawTxt(btnLabel, kUpdateBtn, _centerFmt.Get(), Hex(0xFFFFFF));
 
-        drawTxt(L"تُجلب التحديثات من GitHub فقط مع التحقق من SHA-256.", Rc(16, 184, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
+        // Auto-update on startup toggle row.
+        fillRound(kAutoUpdateRow, 8.0f, Hex(0x2B2D31));
+        strokeRound(kAutoUpdateRow, 8.0f, Hex(0x313338));
+        drawTxt(L"التحديث التلقائي عند التشغيل", Rc(72, 180, 320, 40), _bodyFmt.Get(), Hex(0xF2F3F5));
+
+        const D2D1_RECT_F autoTrack = Rc(28, 190, 38, 20);
+        fillRound(autoTrack, 10.0f, _settings.autoUpdateOnStartup ? Hex(0x5865F2) : Hex(0x4E5058));
+        const float acx = _settings.autoUpdateOnStartup ? 56.0f : 38.0f;
+        _brush->SetColor(Hex(0xFFFFFF));
+        _rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(acx, 200.0f), 7.0f, 7.0f), _brush.Get());
+
+        drawTxt(L"تُجلب التحديثات من GitHub فقط مع التحقق من SHA-256.", Rc(16, 232, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
     }
 
     // Footer divider & buttons.
@@ -651,6 +663,9 @@ void SettingsWindow::OnLButtonDown(int x, int y) {
     } else {
         if (Contains(kUpdateBtn, x, y)) {
             TriggerUpdateButton();
+        } else if (Contains(kAutoUpdateRow, x, y)) {
+            _settings.autoUpdateOnStartup = !_settings.autoUpdateOnStartup;
+            InvalidateRect(_hwnd, nullptr, FALSE);
         }
     }
 }

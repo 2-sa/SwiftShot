@@ -451,14 +451,14 @@ bool UpdateService::DownloadAndVerifyInstaller(
     return true;
 }
 
-bool UpdateService::LaunchInstaller(const std::wstring& installerPath) const {
+bool UpdateService::LaunchInstaller(const std::wstring& installerPath, bool silent) const {
     if (installerPath.empty()) {
         return false;
     }
     const auto workDir = std::filesystem::path(installerPath).parent_path().wstring();
     HINSTANCE res = ShellExecuteW(
-        nullptr, L"open", installerPath.c_str(), nullptr,
-        workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
+        nullptr, L"open", installerPath.c_str(), silent ? L"--silent" : nullptr,
+        workDir.empty() ? nullptr : workDir.c_str(), silent ? SW_HIDE : SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
 

@@ -38,7 +38,7 @@ public:
         const std::function<void(int)>& onProgress,
         std::wstring& outInstallerPath,
         std::wstring& outError) const;
-    bool LaunchInstaller(const std::wstring& installerPath) const;
+    bool LaunchInstaller(const std::wstring& installerPath, bool silent = false) const;
 
 private:
     SemVer _currentVersion{};

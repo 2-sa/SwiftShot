@@ -30,6 +30,7 @@ constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
 constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
 constexpr UINT kMsgInstallFinished = WM_APP + 22;
 constexpr UINT kMsgSyncAvailableUpdate = WM_APP + 23;
+constexpr UINT kMsgSilentInstallReady = WM_APP + 24;
 constexpr UINT_PTR kTimerRetryTray = 2;
 constexpr std::array<UINT, 5> kTrayRetryDelaysMs = {1000, 2000, 4000, 8000, 15000};
 UINT g_msgTaskbarCreated = 0;
@@ -130,18 +131,29 @@ void StartCapture(bool fullScreen = false) {
     }
 }
 
-void TriggerInstallAsync(const UpdateReleaseInfo& release) {
+void TriggerInstallAsync(const UpdateReleaseInfo& release, bool silent = false) {
     if (!g_app || g_app->shared->updateBusy.exchange(true)) {
         return;
     }
-    g_app->tray.SetUpdateBusy(true, L"جارٍ تنزيل التحديث...");
+    if (!silent) {
+        g_app->tray.SetUpdateBusy(true, L"جارٍ تنزيل التحديث...");
+    }
     std::shared_ptr<SharedWorkerState> shared = g_app->shared;
 
-    std::thread([shared, release]() {
+    std::thread([shared, release, silent]() {
         std::wstring installerPath;
         std::wstring error;
         const bool ok = shared->updater.DownloadAndVerifyInstaller(release, {}, installerPath, error);
-        if (ok && shared->updater.LaunchInstaller(installerPath)) {
+        if (silent) {
+            if (ok) {
+                auto* pathPtr = new std::wstring(std::move(installerPath));
+                PostToMain(shared, kMsgSilentInstallReady, 0, reinterpret_cast<LPARAM>(pathPtr), DeleteWString);
+            } else {
+                shared->updateBusy.store(false);
+            }
+            return;
+        }
+        if (ok && shared->updater.LaunchInstaller(installerPath, false)) {
             PostToMain(shared, kMsgInstallFinished, 1, 0);
         } else {
             auto* errPtr = new std::wstring(std::move(error));
@@ -306,12 +318,30 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     g_app->availableUpdate = *res->release;
                     const std::wstring tag = Utf8ToWide(res->release->tagName);
                     g_app->tray.SetAvailableUpdate(tag);
-                    g_app->tray.ShowUpdateNotification(
-                        L"SwiftShot",
-                        L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
+                    if (g_app->settings.autoUpdateOnStartup && !g_app->overlay && !g_app->settingsWin) {
+                        TriggerInstallAsync(*g_app->availableUpdate, true);
+                    } else {
+                        g_app->tray.ShowUpdateNotification(
+                            L"SwiftShot",
+                            L"يتوفر تحديث جديد (" + tag + L"). انقر للتحديث.");
+                    }
                 }
             }
             delete res;
+            TrimWorkingSet();
+            return 0;
+        }
+        case kMsgSilentInstallReady: {
+            auto* path = reinterpret_cast<std::wstring*>(lParam);
+            if (g_app) {
+                if (path && !path->empty() && !g_app->overlay && !g_app->settingsWin
+                    && g_app->shared->updater.LaunchInstaller(*path, true)) {
+                    PostQuitMessage(0);
+                } else {
+                    g_app->shared->updateBusy.store(false);
+                }
+            }
+            delete path;
             TrimWorkingSet();
             return 0;
         }
@@ -439,15 +469,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
     }
 
-    // Silent background update check 3 seconds after startup.
+    // Silent background update check 5 seconds after startup (1 retry after 20s if network isn't up yet).
     std::shared_ptr<SharedWorkerState> shared = state.shared;
     std::thread([shared]() {
-        Sleep(3000);
+        Sleep(5000);
         {
             std::lock_guard<std::mutex> lock(shared->mtx);
             if (shared->exiting) return;
         }
-        auto* res = new UpdateCheckResult(shared->updater.CheckForUpdate());
+        UpdateCheckResult result = shared->updater.CheckForUpdate();
+        if (result.status == UpdateCheckStatus::Error) {
+            Sleep(20000);
+            {
+                std::lock_guard<std::mutex> lock(shared->mtx);
+                if (shared->exiting) return;
+            }
+            result = shared->updater.CheckForUpdate();
+        }
+        auto* res = new UpdateCheckResult(std::move(result));
         PostToMain(shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
     }).detach();
 

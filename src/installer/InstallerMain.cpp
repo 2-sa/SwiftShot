@@ -253,6 +253,16 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // Headless silent self-update mode (no splash window, zero interruption).
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--silent") != nullptr && wcsstr(lpCmdLine, L"--uninstall") == nullptr) {
+        InstallResult res = InstallEngine::Install({});
+        if (res.success) {
+            InstallEngine::LaunchInstalledApp(res.installedExePath);
+        }
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return res.success ? 0 : 1;
+    }
+
     SplashState state;
     g_state = &state;
     if (lpCmdLine && wcsstr(lpCmdLine, L"--uninstall") != nullptr) {

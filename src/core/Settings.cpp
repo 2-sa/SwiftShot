@@ -72,6 +72,7 @@ AppSettings AppSettings::CreateDefault(std::wstring defaultSaveDirectory) {
     s.defaultFormat = ImageFormat::Png;
     s.startWithWindows = true;
     s.showNotifications = true;
+    s.autoUpdateOnStartup = true;
     s.defaultColorHex = "#FF2D2D";
     return s;
 }
@@ -113,6 +114,8 @@ AppSettings SettingsStore::Load() const {
                 settings.startWithWindows = (val == "1" || val == "true");
             } else if (key == "showNotifications") {
                 settings.showNotifications = (val == "1" || val == "true");
+            } else if (key == "autoUpdateOnStartup") {
+                settings.autoUpdateOnStartup = (val == "1" || val == "true");
             } else if (key == "defaultColorHex" && !val.empty()) {
                 settings.defaultColorHex = val;
             }
@@ -145,6 +148,7 @@ bool SettingsStore::Save(const AppSettings& settings) const {
         out << "defaultFormat=" << (settings.defaultFormat == ImageFormat::Jpg ? "JPG" : "PNG") << "\n";
         out << "startWithWindows=" << (settings.startWithWindows ? "1" : "0") << "\n";
         out << "showNotifications=" << (settings.showNotifications ? "1" : "0") << "\n";
+        out << "autoUpdateOnStartup=" << (settings.autoUpdateOnStartup ? "1" : "0") << "\n";
         out << "defaultColorHex=" << settings.defaultColorHex << "\n";
         out.flush();
         if (!out.good()) {

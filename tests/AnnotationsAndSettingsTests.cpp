@@ -96,6 +96,7 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     ASSERT_EQ(def.defaultFormat, ImageFormat::Png);
     ASSERT_TRUE(def.startWithWindows);
     ASSERT_TRUE(def.showNotifications);
+    ASSERT_TRUE(def.autoUpdateOnStartup);
 
     // Round-trip including Arabic directory name and disabling startWithWindows.
     AppSettings saved = def;
@@ -105,6 +106,7 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     saved.defaultFormat = ImageFormat::Jpg;
     saved.startWithWindows = false;
     saved.showNotifications = false;
+    saved.autoUpdateOnStartup = false;
     saved.defaultColorHex = "#5865F2";
     ASSERT_TRUE(store.Save(saved));
 
@@ -115,6 +117,7 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     ASSERT_EQ(loaded.defaultFormat, ImageFormat::Jpg);
     ASSERT_FALSE(loaded.startWithWindows);
     ASSERT_FALSE(loaded.showNotifications);
+    ASSERT_FALSE(loaded.autoUpdateOnStartup);
     ASSERT_EQ(loaded.defaultColorHex, std::string("#5865F2"));
 
     // Corrupt file falls back gracefully without throwing.

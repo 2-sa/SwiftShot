@@ -18,6 +18,7 @@ struct AppSettings {
     ImageFormat defaultFormat = ImageFormat::Png;
     bool startWithWindows = true;
     bool showNotifications = true;
+    bool autoUpdateOnStartup = true;
     std::string defaultColorHex = "#FF2D2D";
 
     static AppSettings CreateDefault(std::wstring defaultSaveDirectory = {});
