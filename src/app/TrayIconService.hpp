@@ -32,6 +32,7 @@ public:
     void SetAvailableUpdate(const std::wstring& tagName);
     void SetUpdateBusy(bool isBusy, const std::wstring& label = {});
 
+    bool IsAdded() const noexcept { return _added; }
     bool IsUpdateBalloonActive() const noexcept { return _updateBalloonActive; }
     void ClearUpdateBalloonActive() noexcept { _updateBalloonActive = false; }
 

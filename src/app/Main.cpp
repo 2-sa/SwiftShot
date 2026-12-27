@@ -12,6 +12,7 @@
 #include <malloc.h>
 #include <objbase.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -29,6 +30,8 @@ constexpr UINT kMsgSilentUpdateDone = WM_APP + 20;
 constexpr UINT kMsgTrayUpdateDone = WM_APP + 21;
 constexpr UINT kMsgInstallFinished = WM_APP + 22;
 constexpr UINT kMsgSyncAvailableUpdate = WM_APP + 23;
+constexpr UINT_PTR kTimerRetryTray = 2;
+constexpr std::array<UINT, 5> kTrayRetryDelaysMs = {1000, 2000, 4000, 8000, 15000};
 UINT g_msgTaskbarCreated = 0;
 
 struct SharedWorkerState {
@@ -50,6 +53,7 @@ struct AppState {
     std::unique_ptr<SettingsWindow> settingsWin;
 
     std::optional<UpdateReleaseInfo> availableUpdate;
+    size_t trayRetryAttempt = 0;
 };
 
 AppState* g_app = nullptr;
@@ -228,13 +232,30 @@ void OpenSettings() {
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
-        if (g_app) {
-            g_app->tray.Recreate();
+        if (g_app && g_app->tray.Recreate()) {
+            KillTimer(hwnd, kTimerRetryTray);
+            g_app->trayRetryAttempt = 0;
         }
         return 0;
     }
 
     switch (msg) {
+        case WM_TIMER:
+            if (wParam == kTimerRetryTray) {
+                KillTimer(hwnd, kTimerRetryTray);
+                if (g_app && !g_app->tray.IsAdded()) {
+                    if (g_app->tray.Recreate()) {
+                        g_app->trayRetryAttempt = 0;
+                    } else {
+                        ++g_app->trayRetryAttempt;
+                        if (g_app->trayRetryAttempt < kTrayRetryDelaysMs.size()) {
+                            SetTimer(hwnd, kTimerRetryTray, kTrayRetryDelaysMs[g_app->trayRetryAttempt], nullptr);
+                        }
+                    }
+                }
+                return 0;
+            }
+            break;
         case WM_QUERYENDSESSION:
             return TRUE;
         case WM_ENDSESSION:
@@ -408,7 +429,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     state.tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
     state.tray.SetNotificationsEnabled(state.settings.showNotifications);
-    state.tray.Create(state.shared->hwnd, state.appIcon);
+    if (!state.tray.Create(state.shared->hwnd, state.appIcon)) {
+        SetTimer(state.shared->hwnd, kTimerRetryTray, kTrayRetryDelaysMs[0], nullptr);
+    }
 
     if (!state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
         state.tray.ShowNotification(

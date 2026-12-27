@@ -375,6 +375,18 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_KEYDOWN:
             OnKeyDown(wParam);
             return 0;
+        case WM_CAPTURECHANGED:
+            _draggingSv = false;
+            _draggingHue = false;
+            _isSelecting = false;
+            _isMovingSelection = false;
+            _activeResizeHandle = -1;
+            if (_isDrawing) {
+                _isDrawing = false;
+                _activeItem.reset();
+            }
+            InvalidateRect(_hwnd, nullptr, FALSE);
+            return 0;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
                 POINT pt{};
@@ -986,17 +998,19 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
             rt->DrawLine(p1, p2, brush, item.strokeWidth, _roundStroke.Get());
             const float dx = p2.x - p1.x;
             const float dy = p2.y - p1.y;
-            const float angle = std::atan2(dy, dx);
-            const float headLen = 14.0f;
-            const float spread = 0.45f;
-            rt->DrawLine(
-                p2,
-                D2D1::Point2F(p2.x - headLen * std::cos(angle - spread), p2.y - headLen * std::sin(angle - spread)),
-                brush, item.strokeWidth, _roundStroke.Get());
-            rt->DrawLine(
-                p2,
-                D2D1::Point2F(p2.x - headLen * std::cos(angle + spread), p2.y - headLen * std::sin(angle + spread)),
-                brush, item.strokeWidth, _roundStroke.Get());
+            if ((dx * dx + dy * dy) >= 4.0f) {
+                const float angle = std::atan2(dy, dx);
+                const float headLen = 14.0f;
+                const float spread = 0.45f;
+                rt->DrawLine(
+                    p2,
+                    D2D1::Point2F(p2.x - headLen * std::cos(angle - spread), p2.y - headLen * std::sin(angle - spread)),
+                    brush, item.strokeWidth, _roundStroke.Get());
+                rt->DrawLine(
+                    p2,
+                    D2D1::Point2F(p2.x - headLen * std::cos(angle + spread), p2.y - headLen * std::sin(angle + spread)),
+                    brush, item.strokeWidth, _roundStroke.Get());
+            }
             break;
         }
         case ToolKind::Rectangle: {
@@ -1076,20 +1090,24 @@ bool OverlayWindow::HitTestColorPopover(int x, int y, int& outIndex) const {
 
 int OverlayWindow::HitTestResizeHandle(int x, int y) const {
     if (!_hasSelection || _selection.empty()) return -1;
-    const int mx = (_selection.x + _selection.right()) / 2;
-    const int my = (_selection.y + _selection.bottom()) / 2;
-    const std::array<POINT, 8> handles = {{
-        {_selection.x, _selection.y}, {mx, _selection.y}, {_selection.right(), _selection.y},
-        {_selection.right(), my},
-        {_selection.right(), _selection.bottom()}, {mx, _selection.bottom()}, {_selection.x, _selection.bottom()},
-        {_selection.x, my},
-    }};
-    for (int i = 0; i < 8; ++i) {
-        if (std::abs(x - handles[static_cast<size_t>(i)].x) <= 7 &&
-            std::abs(y - handles[static_cast<size_t>(i)].y) <= 7) {
-            return i;
-        }
-    }
+    const int l = _selection.x;
+    const int t = _selection.y;
+    const int r = _selection.right();
+    const int b = _selection.bottom();
+
+    // 1) Check 4 corners first (±8px) so corners always win over edges.
+    constexpr int kCornerTol = 8;
+    if (std::abs(x - l) <= kCornerTol && std::abs(y - t) <= kCornerTol) return 0; // Top-Left
+    if (std::abs(x - r) <= kCornerTol && std::abs(y - t) <= kCornerTol) return 2; // Top-Right
+    if (std::abs(x - r) <= kCornerTol && std::abs(y - b) <= kCornerTol) return 4; // Bottom-Right
+    if (std::abs(x - l) <= kCornerTol && std::abs(y - b) <= kCornerTol) return 6; // Bottom-Left
+
+    // 2) Check full length of all 4 border edges (±6px).
+    constexpr int kEdgeTol = 6;
+    if (x >= l && x <= r && std::abs(y - t) <= kEdgeTol) return 1; // Top
+    if (y >= t && y <= b && std::abs(x - r) <= kEdgeTol) return 3; // Right
+    if (x >= l && x <= r && std::abs(y - b) <= kEdgeTol) return 5; // Bottom
+    if (y >= t && y <= b && std::abs(x - l) <= kEdgeTol) return 7; // Left
     return -1;
 }
 
@@ -1248,6 +1266,15 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
         return;
     }
 
+    // Resize handles/edges always take priority over active drawing tool.
+    const int handle = HitTestResizeHandle(x, y);
+    if (handle >= 0) {
+        _activeResizeHandle = handle;
+        _dragInitialSelection = _selection;
+        SetCapture(_hwnd);
+        return;
+    }
+
     if (_activeTool.has_value() && _selection.Contains(x, y)) {
         if (*_activeTool == ToolKind::Text) {
             BeginInlineText(x, y);
@@ -1268,14 +1295,6 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
         return;
     }
 
-    const int handle = HitTestResizeHandle(x, y);
-    if (handle >= 0) {
-        _activeResizeHandle = handle;
-        _dragInitialSelection = _selection;
-        SetCapture(_hwnd);
-        return;
-    }
-
     if (_selection.Contains(x, y)) {
         _isMovingSelection = true;
         _dragInitialSelection = _selection;
@@ -1283,13 +1302,8 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
         return;
     }
 
-    // Start a fresh selection if clicking outside.
-    _isSelecting = true;
-    _undoStack.Clear();
-    _workingBuffer = _capture.DeepCopy();
-    RebuildCaptureBitmap();
-    _selection = IntRect{x, y, 0, 0};
-    SetCapture(_hwnd);
+    // Safely ignore accidental clicks outside an active selection (never wipe drawings).
+    return;
 }
 
 void OverlayWindow::OnMouseMove(int x, int y) {
@@ -1313,24 +1327,29 @@ void OverlayWindow::OnMouseMove(int x, int y) {
     }
 
     if (_activeResizeHandle >= 0) {
+        const int cx = std::clamp(x, 0, _virtualBounds.width);
+        const int cy = std::clamp(y, 0, _virtualBounds.height);
         int l = _dragInitialSelection.x;
         int t = _dragInitialSelection.y;
         int r = _dragInitialSelection.right();
         int b = _dragInitialSelection.bottom();
         switch (_activeResizeHandle) {
-            case 0: l = x; t = y; break;
-            case 1: t = y; break;
-            case 2: r = x; t = y; break;
-            case 3: r = x; break;
-            case 4: r = x; b = y; break;
-            case 5: b = y; break;
-            case 6: l = x; b = y; break;
-            case 7: l = x; break;
+            case 0: l = cx; t = cy; break;
+            case 1: t = cy; break;
+            case 2: r = cx; t = cy; break;
+            case 3: r = cx; break;
+            case 4: r = cx; b = cy; break;
+            case 5: b = cy; break;
+            case 6: l = cx; b = cy; break;
+            case 7: l = cx; break;
             default: break;
         }
-        _selection = IntRect::FromPoints(l, t, r, b);
-        UpdateToolbarRects();
-        InvalidateRect(_hwnd, nullptr, FALSE);
+        const IntRect next = IntRect::FromPoints(l, t, r, b);
+        if (next.width >= 4 && next.height >= 4) {
+            _selection = next;
+            UpdateToolbarRects();
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
         return;
     }
 
@@ -1347,7 +1366,9 @@ void OverlayWindow::OnMouseMove(int x, int y) {
     }
 
     if (_isDrawing && _activeItem) {
-        const PointF p{static_cast<float>(x), static_cast<float>(y)};
+        const float cx = static_cast<float>(std::clamp(x, _selection.x, _selection.right()));
+        const float cy = static_cast<float>(std::clamp(y, _selection.y, _selection.bottom()));
+        const PointF p{cx, cy};
         _activeItem->end = p;
         if (_activeItem->tool == ToolKind::Pen || _activeItem->tool == ToolKind::Highlighter) {
             _activeItem->points.push_back(p);
@@ -1418,6 +1439,12 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
                 _activeItem->end = PointF{static_cast<float>(region.right()), static_cast<float>(region.bottom())};
                 PixelateFilter::ApplyInPlace(_workingBuffer, region, _activeItem->pixelBlockSize);
                 RebuildCaptureBitmap();
+                _undoStack.Push(std::move(*_activeItem));
+            }
+        } else if (_activeItem->tool == ToolKind::Line || _activeItem->tool == ToolKind::Arrow || _activeItem->tool == ToolKind::Rectangle) {
+            const float dx = _activeItem->end.x - _activeItem->start.x;
+            const float dy = _activeItem->end.y - _activeItem->start.y;
+            if ((dx * dx + dy * dy) >= 4.0f) {
                 _undoStack.Push(std::move(*_activeItem));
             }
         } else {
@@ -1556,6 +1583,22 @@ void OverlayWindow::UpdateCursor(int x, int y) {
         return;
     }
 
+    if (_hasSelection) {
+        const int handle = HitTestResizeHandle(x, y);
+        if (handle >= 0) {
+            LPCWSTR cursorId = IDC_ARROW;
+            switch (handle) {
+                case 0: case 4: cursorId = IDC_SIZENWSE; break;
+                case 2: case 6: cursorId = IDC_SIZENESW; break;
+                case 1: case 5: cursorId = IDC_SIZENS; break;
+                case 3: case 7: cursorId = IDC_SIZEWE; break;
+                default: break;
+            }
+            SetCursor(LoadCursorW(nullptr, cursorId));
+            return;
+        }
+    }
+
     if (_hasSelection && _activeTool.has_value() && _selection.Contains(x, y)) {
         switch (*_activeTool) {
             case ToolKind::Text:
@@ -1611,7 +1654,8 @@ PixelBuffer OverlayWindow::ComposeSelection() {
     ComPtr<ID2D1RenderTarget> rt;
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
     if (FAILED(_d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &rt))) {
         return crop;
     }
@@ -1636,6 +1680,9 @@ PixelBuffer OverlayWindow::ComposeSelection() {
 }
 
 void OverlayWindow::ExecuteCopy() {
+    if (!_hasSelection || _selection.empty()) {
+        return;
+    }
     PixelBuffer finalImg = ComposeSelection();
     if (!finalImg.empty() && ImageExportService::CopyToClipboard(_hwnd, finalImg)) {
         if (_onNotify) {
@@ -1646,6 +1693,9 @@ void OverlayWindow::ExecuteCopy() {
 }
 
 void OverlayWindow::ExecuteSave() {
+    if (!_hasSelection || _selection.empty()) {
+        return;
+    }
     PixelBuffer finalImg = ComposeSelection();
     if (finalImg.empty()) {
         CloseSafely();
