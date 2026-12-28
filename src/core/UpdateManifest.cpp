@@ -355,6 +355,13 @@ bool GitHubReleaseParser::IsAllowedGitHubHost(std::string_view url) noexcept {
         return false;
     }
 
+    // Reject authority tricks (userinfo '@', backslashes '\', whitespace/control chars).
+    for (unsigned char ch : host) {
+        if (ch <= 0x20 || ch == '@' || ch == '\\') {
+            return false;
+        }
+    }
+
     // Reject explicit non-443 ports (e.g. https://github.com:8443/...).
     const size_t colon = host.find(':');
     if (colon != std::string_view::npos) {

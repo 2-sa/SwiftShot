@@ -88,7 +88,17 @@ AppSettings SettingsStore::Load() const {
     }
 
     std::string line;
+    bool firstLine = true;
     while (std::getline(in, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3
+                && static_cast<unsigned char>(line[0]) == 0xEF
+                && static_cast<unsigned char>(line[1]) == 0xBB
+                && static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         const size_t eq = line.find('=');
         if (eq == std::string::npos) {
             continue;
@@ -98,7 +108,8 @@ AppSettings SettingsStore::Load() const {
 
         try {
             if (key == "hotkeyModifiers") {
-                settings.hotkeyModifiers = static_cast<uint32_t>(std::stoul(val));
+                constexpr uint32_t kValidModMask = 0x0001u | 0x0002u | 0x0004u | 0x0008u; // ALT|CTRL|SHIFT|WIN
+                settings.hotkeyModifiers = static_cast<uint32_t>(std::stoul(val)) & kValidModMask;
             } else if (key == "hotkeyVirtualKey") {
                 const uint32_t vk = static_cast<uint32_t>(std::stoul(val));
                 if (vk != 0) {
@@ -137,23 +148,25 @@ bool SettingsStore::Save(const AppSettings& settings) const {
     }
 
     const auto tmpPath = _filePath.wstring() + L".tmp";
+    bool wroteOk = false;
     {
         std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            return false;
+        if (out.is_open()) {
+            out << "hotkeyModifiers=" << settings.hotkeyModifiers << "\n";
+            out << "hotkeyVirtualKey=" << settings.hotkeyVirtualKey << "\n";
+            out << "saveDirectory=" << WideToUtf8(settings.saveDirectory) << "\n";
+            out << "defaultFormat=" << (settings.defaultFormat == ImageFormat::Jpg ? "JPG" : "PNG") << "\n";
+            out << "startWithWindows=" << (settings.startWithWindows ? "1" : "0") << "\n";
+            out << "showNotifications=" << (settings.showNotifications ? "1" : "0") << "\n";
+            out << "autoUpdateOnStartup=" << (settings.autoUpdateOnStartup ? "1" : "0") << "\n";
+            out << "defaultColorHex=" << settings.defaultColorHex << "\n";
+            out.flush();
+            wroteOk = out.good();
         }
-        out << "hotkeyModifiers=" << settings.hotkeyModifiers << "\n";
-        out << "hotkeyVirtualKey=" << settings.hotkeyVirtualKey << "\n";
-        out << "saveDirectory=" << WideToUtf8(settings.saveDirectory) << "\n";
-        out << "defaultFormat=" << (settings.defaultFormat == ImageFormat::Jpg ? "JPG" : "PNG") << "\n";
-        out << "startWithWindows=" << (settings.startWithWindows ? "1" : "0") << "\n";
-        out << "showNotifications=" << (settings.showNotifications ? "1" : "0") << "\n";
-        out << "autoUpdateOnStartup=" << (settings.autoUpdateOnStartup ? "1" : "0") << "\n";
-        out << "defaultColorHex=" << settings.defaultColorHex << "\n";
-        out.flush();
-        if (!out.good()) {
-            return false;
-        }
+    }
+    if (!wroteOk) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
     }
 
     const BOOL moved = MoveFileExW(

@@ -9,6 +9,7 @@
 #include "core/Settings.hpp"
 
 #include <Windows.h>
+#include <ShlObj.h>
 #include <malloc.h>
 #include <objbase.h>
 
@@ -60,9 +61,22 @@ struct AppState {
 AppState* g_app = nullptr;
 
 std::wstring GetCurrentExePath() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return std::wstring(buf, len);
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return buf;
+        }
+        if (buf.size() >= 32768) {
+            buf.resize(len);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
 }
 
 void TrimWorkingSet() {
@@ -71,6 +85,12 @@ void TrimWorkingSet() {
 }
 
 std::wstring GetSettingsFilePath() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) && raw) {
+        std::wstring path = std::wstring(raw) + L"\\SwiftShot\\settings.json";
+        CoTaskMemFree(raw);
+        return path;
+    }
     wchar_t buf[MAX_PATH]{};
     const DWORD len = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
@@ -153,12 +173,15 @@ void TriggerInstallAsync(const UpdateReleaseInfo& release, bool silent = false) 
             }
             return;
         }
-        if (ok && shared->updater.LaunchInstaller(installerPath, false)) {
-            PostToMain(shared, kMsgInstallFinished, 1, 0);
-        } else {
-            auto* errPtr = new std::wstring(std::move(error));
-            PostToMain(shared, kMsgInstallFinished, 0, reinterpret_cast<LPARAM>(errPtr), DeleteWString);
+        if (ok) {
+            if (shared->updater.LaunchInstaller(installerPath, false)) {
+                PostToMain(shared, kMsgInstallFinished, 1, 0);
+                return;
+            }
+            error = L"تعذّر تشغيل مثبّت التحديث.";
         }
+        auto* errPtr = new std::wstring(std::move(error));
+        PostToMain(shared, kMsgInstallFinished, 0, reinterpret_cast<LPARAM>(errPtr), DeleteWString);
     }).detach();
 }
 
@@ -206,9 +229,12 @@ void OpenSettings() {
             }
             std::wstring path;
             const bool ok = shared->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
-            if (ok && shared->updater.LaunchInstaller(path)) {
-                PostToMain(shared, kMsgInstallFinished, 1, 0);
-                return true;
+            if (ok) {
+                if (shared->updater.LaunchInstaller(path)) {
+                    PostToMain(shared, kMsgInstallFinished, 1, 0);
+                    return true;
+                }
+                outErr = L"تعذّر تشغيل مثبّت التحديث.";
             }
             shared->updateBusy.store(false);
             return false;
@@ -225,10 +251,15 @@ void OpenSettings() {
             if (!g_app) return;
             g_app->settings = updated;
             g_app->settingsStore->Save(updated);
-            g_app->hotkey.Register(g_app->shared->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
+            const bool hkOk = g_app->hotkey.Register(g_app->shared->hwnd, updated.hotkeyModifiers, updated.hotkeyVirtualKey);
             g_app->tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(updated.hotkeyModifiers, updated.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
             g_app->tray.SetNotificationsEnabled(updated.showNotifications);
             StartupRegistryService::SetEnabled(updated.startWithWindows, GetCurrentExePath());
+            if (!hkOk) {
+                g_app->tray.ShowNotification(
+                    L"SwiftShot",
+                    L"تعذّر تسجيل الاختصار الجديد (قد يكون مستخدماً من برنامج آخر).");
+            }
         },
         []() {
             if (g_app) {
@@ -244,9 +275,14 @@ void OpenSettings() {
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
-        if (g_app && g_app->tray.Recreate()) {
-            KillTimer(hwnd, kTimerRetryTray);
-            g_app->trayRetryAttempt = 0;
+        if (g_app) {
+            if (g_app->tray.Recreate()) {
+                KillTimer(hwnd, kTimerRetryTray);
+                g_app->trayRetryAttempt = 0;
+            } else {
+                g_app->trayRetryAttempt = 0;
+                SetTimer(hwnd, kTimerRetryTray, kTrayRetryDelaysMs[0], nullptr);
+            }
         }
         return 0;
     }

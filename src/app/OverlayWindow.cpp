@@ -361,6 +361,14 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEMOVE:
             OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
+        case WM_MOUSELEAVE:
+            if (_hoverVIndex != -1 || _hoverHIndex != -1 || _hoverColorIndex != -1) {
+                _hoverVIndex = -1;
+                _hoverHIndex = -1;
+                _hoverColorIndex = -1;
+                InvalidateRect(_hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_LBUTTONUP:
             OnLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
@@ -537,12 +545,12 @@ void OverlayWindow::Render() {
             _rt->DrawRectangle(hr, _brush.Get(), 1.0f);
         }
 
-        // Dimension badge.
+        // Dimension badge (clamped inside screen so 4K & right-edge selections never clip).
         wchar_t dimBuf[48]{};
         std::swprintf(dimBuf, 48, L"%d × %d", _selection.width, _selection.height);
-        const float badgeW = 78.0f;
+        const float badgeW = 86.0f;
         const float badgeH = 22.0f;
-        float bx = sx1;
+        const float bx = std::clamp(sx1, 4.0f, std::max(4.0f, fullW - badgeW - 4.0f));
         float by = sy1 - badgeH - 5.0f;
         if (by < 4.0f) by = sy1 + 5.0f;
         const D2D1_RECT_F badgeRect = D2D1::RectF(bx, by, bx + badgeW, by + badgeH);
@@ -1027,12 +1035,11 @@ void OverlayWindow::RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
                 const bool rtl = ContainsArabic(item.text);
                 _annotationTextFormat->SetReadingDirection(
                     rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+                // In DirectWrite RTL, TRAILING aligns to box.left (origin.x), keeping Arabic text right where typed.
                 _annotationTextFormat->SetTextAlignment(
                     rtl ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
                 const auto origin = pt(item.start);
-                const D2D1_RECT_F box = rtl
-                    ? D2D1::RectF(origin.x - 280.0f, origin.y, origin.x + 220.0f, origin.y + 300.0f)
-                    : D2D1::RectF(origin.x, origin.y, origin.x + 500.0f, origin.y + 300.0f);
+                const D2D1_RECT_F box = D2D1::RectF(origin.x, origin.y, origin.x + 500.0f, origin.y + 300.0f);
                 rt->DrawTextW(
                     item.text.c_str(),
                     static_cast<UINT32>(item.text.size()),
@@ -1230,6 +1237,7 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
     if (_colorPopoverOpen) {
         _colorPopoverOpen = false;
         InvalidateRect(_hwnd, nullptr, FALSE);
+        return; // Dismissing the color picker should not accidentally draw or trigger reselect.
     }
 
     if (_hasSelection && _verticalBarRect.Contains(x, y)) {
@@ -1328,8 +1336,10 @@ void OverlayWindow::OnMouseMove(int x, int y) {
     }
 
     if (_pendingReselect) {
-        const int dx = std::abs(x - _dragStart.x);
-        const int dy = std::abs(y - _dragStart.y);
+        const int cx = std::clamp(x, 0, _virtualBounds.width);
+        const int cy = std::clamp(y, 0, _virtualBounds.height);
+        const int dx = std::abs(cx - _dragStart.x);
+        const int dy = std::abs(cy - _dragStart.y);
         if (dx < 4 || dy < 4) {
             return;
         }
@@ -1344,7 +1354,7 @@ void OverlayWindow::OnMouseMove(int x, int y) {
             _workingBuffer = _capture.DeepCopy();
             RebuildCaptureBitmap();
         }
-        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, x, y);
+        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, cx, cy);
         _hasSelection = !_selection.empty();
         UpdateToolbarRects();
         InvalidateRect(_hwnd, nullptr, FALSE);
@@ -1352,7 +1362,9 @@ void OverlayWindow::OnMouseMove(int x, int y) {
     }
 
     if (_isSelecting) {
-        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, x, y);
+        const int cx = std::clamp(x, 0, _virtualBounds.width);
+        const int cy = std::clamp(y, 0, _virtualBounds.height);
+        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, cx, cy);
         _hasSelection = !_selection.empty();
         UpdateToolbarRects();
         InvalidateRect(_hwnd, nullptr, FALSE);
@@ -1404,7 +1416,17 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         const PointF p{cx, cy};
         _activeItem->end = p;
         if (_activeItem->tool == ToolKind::Pen || _activeItem->tool == ToolKind::Highlighter) {
-            _activeItem->points.push_back(p);
+            constexpr size_t kMaxStrokePoints = 8192;
+            if (_activeItem->points.empty()) {
+                _activeItem->points.push_back(p);
+            } else if (_activeItem->points.size() < kMaxStrokePoints) {
+                const PointF& last = _activeItem->points.back();
+                const float dx = p.x - last.x;
+                const float dy = p.y - last.y;
+                if ((dx * dx + dy * dy) >= 2.25f) {
+                    _activeItem->points.push_back(p);
+                }
+            }
         }
         InvalidateRect(_hwnd, nullptr, FALSE);
         return;
@@ -1419,6 +1441,13 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         _hoverVIndex = newV;
         _hoverHIndex = newH;
         _hoverColorIndex = newC;
+        if (newV != -1 || newH != -1 || newC != -1) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = _hwnd;
+            TrackMouseEvent(&tme);
+        }
         InvalidateRect(_hwnd, nullptr, FALSE);
     }
 }
@@ -1450,6 +1479,9 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
     if (_isSelecting) {
         _isSelecting = false;
         _hasSelection = (_selection.width >= 4 && _selection.height >= 4);
+        if (!_hasSelection) {
+            _selection = IntRect{};
+        }
         UpdateToolbarRects();
         InvalidateRect(_hwnd, nullptr, FALSE);
         return;
@@ -1539,6 +1571,18 @@ void OverlayWindow::ExecuteRedo() {
 }
 
 void OverlayWindow::SelectFullScreen(bool cycleClear) {
+    if (_hwnd && GetCapture() == _hwnd) {
+        ReleaseCapture();
+    }
+    _isSelecting = false;
+    _pendingReselect = false;
+    _isMovingSelection = false;
+    _activeResizeHandle = -1;
+    if (_isDrawing) {
+        _isDrawing = false;
+        _activeItem.reset();
+    }
+
     const IntRect fullVirtual{0, 0, _virtualBounds.width, _virtualBounds.height};
     POINT refPt{};
     if (_hasSelection && !_selection.empty() && !(_selection == fullVirtual)) {
@@ -1724,7 +1768,7 @@ PixelBuffer OverlayWindow::ComposeSelection() {
 }
 
 void OverlayWindow::ExecuteCopy() {
-    if (!_hasSelection || _selection.empty()) {
+    if (_modalDialogOpen || !_hasSelection || _selection.empty()) {
         return;
     }
     PixelBuffer finalImg = ComposeSelection();
@@ -1737,7 +1781,7 @@ void OverlayWindow::ExecuteCopy() {
 }
 
 void OverlayWindow::ExecuteSave() {
-    if (!_hasSelection || _selection.empty()) {
+    if (_modalDialogOpen || !_hasSelection || _selection.empty()) {
         return;
     }
     PixelBuffer finalImg = ComposeSelection();
@@ -1772,7 +1816,11 @@ void OverlayWindow::ExecuteSave() {
     }
 
     bool saved = false;
-    if (SUCCEEDED(dlg->Show(_hwnd))) {
+    _modalDialogOpen = true;
+    const HRESULT showHr = dlg->Show(_hwnd);
+    _modalDialogOpen = false;
+
+    if (SUCCEEDED(showHr)) {
         ComPtr<IShellItem> resultItem;
         if (SUCCEEDED(dlg->GetResult(&resultItem))) {
             PWSTR rawPath = nullptr;

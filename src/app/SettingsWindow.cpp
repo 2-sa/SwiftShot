@@ -321,8 +321,25 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             OnMouseMove(
                 static_cast<int>(GET_X_LPARAM(lParam) / scale),
                 static_cast<int>(GET_Y_LPARAM(lParam) / scale));
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = _hwnd;
+            TrackMouseEvent(&tme);
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (_hoverId != -1) {
+                _hoverId = -1;
+                InvalidateRect(_hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && _listeningHotkey) {
+                SetListeningHotkey(false);
+                InvalidateRect(_hwnd, nullptr, FALSE);
+            }
+            break;
         case WM_KEYDOWN:
             OnKeyDown(wParam);
             return 0;
@@ -815,11 +832,24 @@ std::wstring SettingsWindow::FormatHotkey(uint32_t mods, uint32_t vk) {
     if (mods & MOD_WIN) s += L"Win + ";
 
     if (vk == VK_SNAPSHOT) return s + L"PrintScreen";
+    if (vk == VK_DELETE) return s + L"Delete";
+    if (vk == VK_INSERT) return s + L"Insert";
+    if (vk == VK_HOME) return s + L"Home";
+    if (vk == VK_END) return s + L"End";
+    if (vk == VK_PRIOR) return s + L"PageUp";
+    if (vk == VK_NEXT) return s + L"PageDown";
+    if (vk == VK_LEFT) return s + L"Left";
+    if (vk == VK_RIGHT) return s + L"Right";
+    if (vk == VK_UP) return s + L"Up";
+    if (vk == VK_DOWN) return s + L"Down";
+    if (vk == VK_PAUSE) return s + L"Pause";
+    if (vk == VK_SCROLL) return s + L"ScrollLock";
+    if (vk == VK_SPACE) return s + L"Space";
+    if (vk == VK_TAB) return s + L"Tab";
+    if (vk == VK_BACK) return s + L"Backspace";
     if (vk >= '0' && vk <= '9') return s + wchar_t(vk);
     if (vk >= 'A' && vk <= 'Z') return s + wchar_t(vk);
     if (vk >= VK_F1 && vk <= VK_F24) return s + L"F" + std::to_wstring(vk - VK_F1 + 1);
-    if (vk == VK_PRIOR) return s + L"PageUp";
-    if (vk == VK_NEXT) return s + L"PageDown";
 
     wchar_t name[64]{};
     const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);

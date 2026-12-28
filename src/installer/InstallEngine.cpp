@@ -25,9 +25,50 @@ constexpr wchar_t kUninstallExeName[] = L"SwiftShot-Uninstall.exe";
 constexpr wchar_t kShortcutName[] = L"SwiftShot.lnk";
 
 std::wstring GetCurrentExePath() {
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return std::wstring(buf, len);
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1 || buf.size() >= 32768) {
+            buf.resize(len);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool ShouldEnableStartWithWindows() {
+    // Default is true on fresh install, but respect user opt-out (startWithWindows=0) on upgrades/updates.
+    PWSTR raw = nullptr;
+    std::wstring settingsPath;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) && raw) {
+        settingsPath = std::wstring(raw) + L"\\SwiftShot\\settings.json";
+        CoTaskMemFree(raw);
+    }
+    if (settingsPath.empty()) {
+        return true;
+    }
+    std::ifstream in(settingsPath, std::ios::binary);
+    if (!in.is_open()) {
+        return true;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find("startWithWindows=") != std::string::npos) {
+            const size_t eq = line.find('=');
+            std::string val = line.substr(eq + 1);
+            while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ' || val.back() == '\t')) {
+                val.pop_back();
+            }
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+                val.erase(val.begin());
+            }
+            return (val == "1" || val == "true");
+        }
+    }
+    return true;
 }
 
 std::wstring FormatWin32Error(DWORD err) {
@@ -334,13 +375,15 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
     if (progress) progress(94, L"تسجيل البرنامج في ويندوز...");
     RegisterUninstall(targetDir, exePath, uninstallerPath, hasUninstaller);
 
-    // Enable start with Windows by default (can be toggled off in Settings).
-    HKEY runKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &runKey, nullptr) == ERROR_SUCCESS && runKey) {
-        const std::wstring quoted = L"\"" + exePath + L"\"";
-        const DWORD bytes = static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t));
-        RegSetValueExW(runKey, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()), bytes);
-        RegCloseKey(runKey);
+    // Enable start with Windows by default on fresh installs, respecting existing user opt-out on upgrades.
+    if (ShouldEnableStartWithWindows()) {
+        HKEY runKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &runKey, nullptr) == ERROR_SUCCESS && runKey) {
+            const std::wstring quoted = L"\"" + exePath + L"\"";
+            const DWORD bytes = static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t));
+            RegSetValueExW(runKey, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(quoted.c_str()), bytes);
+            RegCloseKey(runKey);
+        }
     }
 
     if (progress) progress(100, L"اكتمل التثبيت!");
@@ -380,8 +423,9 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
         && installDir.find(L'"') == std::wstring::npos
         && _wcsicmp(dirPath.filename().c_str(), L"SwiftShot") == 0;
     if (safeDir) {
-        std::wstring cmdLine = L"cmd.exe /c for /l %i in (1,1,10) do (rmdir /s /q \""
-            + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0)";
+        // Wait ~1s per retry so SwiftShot-Uninstall.exe finishes exiting before rmdir cleans the folder.
+        std::wstring cmdLine = L"cmd.exe /c for /l %i in (1,1,15) do (rmdir /s /q \""
+            + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0 & ping -n 2 127.0.0.1 >nul)";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;

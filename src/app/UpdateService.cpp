@@ -61,13 +61,18 @@ bool CrackHttpsUrl(
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUserNameLength = static_cast<DWORD>(-1);
+    parts.dwPasswordLength = static_cast<DWORD>(-1);
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
     parts.dwExtraInfoLength = static_cast<DWORD>(-1);
 
     if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &parts)) {
         return false;
     }
-    if (parts.nScheme != INTERNET_SCHEME_HTTPS) {
+    if (parts.nScheme != INTERNET_SCHEME_HTTPS
+        || parts.nPort != INTERNET_DEFAULT_HTTPS_PORT
+        || parts.dwUserNameLength > 0
+        || parts.dwPasswordLength > 0) {
         return false;
     }
     outHost.assign(parts.lpszHostName, parts.dwHostNameLength);
@@ -291,10 +296,11 @@ bool HttpDownloadToFile(
     }
 
     out.flush();
+    const bool flushOk = out.good();
     out.close();
-    if (totalRead == 0) {
+    if (!flushOk || totalRead == 0) {
         std::filesystem::remove(destPath, ec);
-        outError = L"ملف التحديث فارغ.";
+        outError = flushOk ? L"ملف التحديث فارغ." : L"تعذّر حفظ ملف التحديث على القرص.";
         return false;
     }
     if (onProgress) {
@@ -434,7 +440,7 @@ bool UpdateService::DownloadAndVerifyInstaller(
         }
     }
 
-    const std::wstring destPath = (tempDir / (release.tagName + "-SwiftShot-Setup.exe")).wstring();
+    const std::wstring destPath = (tempDir / (release.version.ToTagString() + "-SwiftShot-Setup.exe")).wstring();
 
     if (!HttpDownloadToFile(installerAsset->downloadUrl, ua, destPath, onProgress, outError)) {
         return false;

@@ -42,6 +42,12 @@ bool ScreenCaptureService::CaptureVirtualScreen(IntRect& outBounds, PixelBuffer&
     }
 
     PixelBuffer buf = PixelBuffer::Create(vw, vh);
+    if (buf.empty()) {
+        DeleteObject(bitmap);
+        DeleteDC(memDc);
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = vw;

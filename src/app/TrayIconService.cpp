@@ -463,6 +463,16 @@ void TrayIconService::ShowMenu() {
     }
 
     _menuHwnd = popup;
+    // Match the actual monitor DPI for mixed-DPI multi-monitor setups.
+    const UINT winDpi = GetDpiForWindow(popup);
+    if (winDpi > 0 && winDpi != sysDpi) {
+        state->dpiScale = static_cast<float>(winDpi) / 96.0f;
+        const int scaledW = static_cast<int>(kMenuLogicalW * state->dpiScale);
+        const int scaledH = static_cast<int>(kMenuLogicalH * state->dpiScale);
+        const IntRect scaledRect = ToolbarPositioner::ComputeTrayMenuRect(
+            cursor.x, cursor.y, workArea, edge, scaledW, scaledH, static_cast<int>(6 * state->dpiScale));
+        SetWindowPos(popup, HWND_TOPMOST, scaledRect.x, scaledRect.y, scaledRect.width, scaledRect.height, SWP_NOACTIVATE);
+    }
     const DWORD darkMode = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
     DwmSetWindowAttribute(popup, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND on Windows 11

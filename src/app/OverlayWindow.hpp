@@ -133,6 +133,7 @@ private:
     UndoRedoStack _undoStack;
     std::optional<AnnotationItem> _activeItem;
     POINT _inlineTextPos{};
+    bool _modalDialogOpen = false;
     bool _closing = false;
 };
 

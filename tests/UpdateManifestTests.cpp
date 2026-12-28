@@ -34,6 +34,9 @@ SWIFTSHOT_TEST(IsAllowedGitHubHost_AllowsOnlyHttpsGitHubHosts) {
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://evil.example/SwiftShot-Setup.exe"));
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com.evil.example/file"));
     ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com:8443/2-sa/SwiftShot"));
+    ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://api.github.com@evil.example/file"));
+    ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com\\@evil.example/file"));
+    ASSERT_FALSE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com /file"));
     ASSERT_TRUE(GitHubReleaseParser::IsAllowedGitHubHost("https://github.com:443/2-sa/SwiftShot"));
 }
 

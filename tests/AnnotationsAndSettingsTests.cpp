@@ -120,6 +120,16 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
     ASSERT_FALSE(loaded.autoUpdateOnStartup);
     ASSERT_EQ(loaded.defaultColorHex, std::string("#5865F2"));
 
+    // UTF-8 BOM on line 1 and out-of-range modifier bits must be handled safely.
+    {
+        std::ofstream bom(path, std::ios::binary | std::ios::trunc);
+        bom << "\xEF\xBB\xBFhotkeyModifiers=65535\n";
+        bom << "hotkeyVirtualKey=46\n";
+    }
+    const AppSettings fromBom = store.Load();
+    ASSERT_EQ(fromBom.hotkeyModifiers, static_cast<uint32_t>(0x000Fu));
+    ASSERT_EQ(fromBom.hotkeyVirtualKey, static_cast<uint32_t>(46));
+
     // Corrupt file falls back gracefully without throwing.
     {
         std::ofstream bad(path, std::ios::binary | std::ios::trunc);

@@ -10,6 +10,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -28,6 +30,12 @@ struct ProgressPayload {
     std::wstring status;
 };
 
+struct SplashAlive {
+    std::mutex mtx;
+    HWND hwnd = nullptr;
+    bool alive = true;
+};
+
 struct SplashState {
     HWND hwnd = nullptr;
     int width = 320;
@@ -36,9 +44,11 @@ struct SplashState {
     bool uninstallMode = false;
     int percent = 5;
     std::wstring status = L"جارٍ التجهيز...";
+    bool finished = false;
     bool failed = false;
     std::wstring errorText;
     std::wstring errorDetail;
+    std::shared_ptr<SplashAlive> alive = std::make_shared<SplashAlive>();
 
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> dwrite;
@@ -138,7 +148,8 @@ void RenderSplash(SplashState& s) {
     const float titleY = s.uninstallMode ? 36.0f : 126.0f;
     s.brush->SetColor(Hex(0xF2F3F5));
     if (s.titleFmt) {
-        s.rt->DrawTextW(L"SwiftShot", 8, s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
+        constexpr wchar_t kTitle[] = L"SwiftShot";
+        s.rt->DrawTextW(kTitle, static_cast<UINT32>(wcslen(kTitle)), s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
     }
 
     const float statusY = titleY + 34.0f;
@@ -221,11 +232,13 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     if (!g_state->uninstallMode) {
                         InstallEngine::LaunchInstalledApp(r->installedExePath);
                     }
+                    g_state->finished = true;
                     g_state->percent = 100;
                     g_state->status = g_state->uninstallMode ? L"أُزيل SwiftShot بنجاح." : L"اكتمل التثبيت!";
                     InvalidateRect(hwnd, nullptr, FALSE);
                     SetTimer(hwnd, 1, 600, nullptr);
                 } else {
+                    g_state->finished = true;
                     g_state->failed = true;
                     g_state->status = g_state->uninstallMode ? L"تعذّرت الإزالة" : L"تعذّر التثبيت";
                     g_state->errorText = L"خطأ في خطوة: " + r->stepLabel;
@@ -236,11 +249,22 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             delete r;
             return 0;
         }
+        case WM_CLOSE:
+            if (g_state && !g_state->finished && !g_state->failed) {
+                return 0; // Prevent Alt+F4 mid-install from leaving a partial copy.
+            }
+            DestroyWindow(hwnd);
+            return 0;
         case WM_TIMER:
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
             return 0;
         case WM_DESTROY:
+            if (g_state && g_state->alive) {
+                std::lock_guard<std::mutex> lock(g_state->alive->mtx);
+                g_state->alive->alive = false;
+                g_state->alive->hwnd = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         default:
@@ -301,7 +325,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_INSTALLER));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+    static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+    wc.hbrBackground = s_bgBrush;
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
@@ -329,6 +354,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         return 1;
     }
 
+    // Match the target monitor's DPI before first paint (PerMonitorV2).
+    const UINT winDpi = GetDpiForWindow(state.hwnd);
+    if (winDpi > 0 && winDpi != sysDpi) {
+        state.dpiScale = static_cast<float>(winDpi) / 96.0f;
+        const int scaledW = static_cast<int>(state.width * state.dpiScale);
+        const int scaledH = static_cast<int>(state.height * state.dpiScale);
+        const int nsx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - scaledW) / 2;
+        const int nsy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - scaledH) / 2;
+        SetWindowPos(state.hwnd, HWND_TOPMOST, nsx, nsy, scaledW, scaledH, SWP_NOACTIVATE);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state.alive->mtx);
+        state.alive->hwnd = state.hwnd;
+        state.alive->alive = true;
+    }
+
     const DWORD darkMode = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
     DwmSetWindowAttribute(state.hwnd, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND
@@ -337,12 +379,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     ShowWindow(state.hwnd, SW_SHOW);
     UpdateWindow(state.hwnd);
 
-    HWND hwnd = state.hwnd;
+    std::shared_ptr<SplashAlive> alive = state.alive;
     const bool uninstall = state.uninstallMode;
-    std::thread([hwnd, uninstall]() {
-        auto progress = [hwnd](int pct, const std::wstring& status) {
+    std::thread([alive, uninstall]() {
+        auto progress = [alive](int pct, const std::wstring& status) {
             auto* payload = new ProgressPayload{pct, status};
-            if (!PostMessageW(hwnd, kMsgProgress, 0, reinterpret_cast<LPARAM>(payload))) {
+            std::lock_guard<std::mutex> lock(alive->mtx);
+            if (!alive->alive || !alive->hwnd || !IsWindow(alive->hwnd)
+                || !PostMessageW(alive->hwnd, kMsgProgress, 0, reinterpret_cast<LPARAM>(payload))) {
                 delete payload;
             }
         };
@@ -350,7 +394,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
             ? InstallEngine::Uninstall(progress)
             : InstallEngine::Install(progress);
         auto* heapRes = new InstallResult(std::move(res));
-        if (!PostMessageW(hwnd, kMsgDone, 0, reinterpret_cast<LPARAM>(heapRes))) {
+        std::lock_guard<std::mutex> lock(alive->mtx);
+        if (!alive->alive || !alive->hwnd || !IsWindow(alive->hwnd)
+            || !PostMessageW(alive->hwnd, kMsgDone, 0, reinterpret_cast<LPARAM>(heapRes))) {
             delete heapRes;
         }
     }).detach();

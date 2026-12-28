@@ -89,23 +89,21 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
 
     const std::wstring tmpPath = filePath + L".tmp";
     bool encodedOk = false;
-    {
+    do {
         ComPtr<IWICImagingFactory> factory;
         HRESULT hr = CoCreateInstance(
             CLSID_WICImagingFactory,
             nullptr,
             CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(&factory));
-        if (FAILED(hr)) {
-            return false;
-        }
+        if (FAILED(hr)) break;
 
         ComPtr<IWICStream> stream;
         hr = factory->CreateStream(&stream);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         hr = stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         const GUID containerGuid = (format == ImageFormat::Jpg)
             ? GUID_ContainerFormatJpeg
@@ -113,15 +111,15 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
 
         ComPtr<IWICBitmapEncoder> encoder;
         hr = factory->CreateEncoder(containerGuid, nullptr, &encoder);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         ComPtr<IWICBitmapFrameEncode> frame;
         ComPtr<IPropertyBag2> props;
         hr = encoder->CreateNewFrame(&frame, &props);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         if (format == ImageFormat::Jpg && props) {
             PROPBAG2 option{};
@@ -131,16 +129,15 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
             varValue.vt = VT_R4;
             varValue.fltVal = 0.92f;
             if (FAILED(props->Write(1, &option, &varValue))) {
-                std::filesystem::remove(tmpPath, ec);
-                return false;
+                break;
             }
         }
 
         hr = frame->Initialize(props.Get());
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         hr = frame->SetSize(static_cast<UINT>(image.width), static_cast<UINT>(image.height));
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) break;
 
         const WICPixelFormatGUID desiredFormat = (format == ImageFormat::Jpg)
             ? GUID_WICPixelFormat24bppBGR
@@ -148,8 +145,7 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
         WICPixelFormatGUID actualFormat = desiredFormat;
         hr = frame->SetPixelFormat(&actualFormat);
         if (FAILED(hr) || !IsEqualGUID(actualFormat, desiredFormat)) {
-            std::filesystem::remove(tmpPath, ec);
-            return false;
+            break;
         }
 
         if (format == ImageFormat::Jpg) {
@@ -184,7 +180,7 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
             hr = encoder->Commit();
         }
         encodedOk = SUCCEEDED(hr);
-    }
+    } while (false);
 
     if (!encodedOk) {
         std::filesystem::remove(tmpPath, ec);

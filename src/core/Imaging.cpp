@@ -37,6 +37,9 @@ PixelBuffer PixelBuffer::Crop(const IntRect& rect) const {
     }
 
     PixelBuffer out = PixelBuffer::Create(clipped.width, clipped.height);
+    if (out.empty()) {
+        return out;
+    }
     const size_t rowBytes = static_cast<size_t>(clipped.width) * 4;
     for (int row = 0; row < clipped.height; ++row) {
         const uint8_t* src = pixels.data()
