@@ -53,10 +53,17 @@ PixelBuffer PixelBuffer::Crop(const IntRect& rect) const {
 
 PixelBuffer PixelBuffer::DeepCopy() const {
     PixelBuffer out;
+    if (empty()) {
+        return out;
+    }
+    try {
+        out.pixels = pixels;
+    } catch (...) {
+        return PixelBuffer{};
+    }
     out.width = width;
     out.height = height;
     out.stride = stride;
-    out.pixels = pixels;
     return out;
 }
 

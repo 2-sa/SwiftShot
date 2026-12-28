@@ -31,33 +31,38 @@ SWIFTSHOT_TEST(PrivacyAudit_NoForbiddenNetworkingOrTelemetryOutsideUpdateService
     const std::filesystem::path srcDir = root / "src";
     ASSERT_TRUE(std::filesystem::exists(srcDir));
 
-    constexpr std::array<const char*, 5> kGloballyForbidden = {
+    constexpr std::array<const char*, 6> kGloballyForbidden = {
         "wininet",
         "winsock",
         "ws2_32",
         "urldownloadtofile",
         "telemetry",
+        "snapzero",
     };
 
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(srcDir)) {
-        if (!entry.is_regular_file()) continue;
-        const auto ext = ToLowerAscii(entry.path().extension().string());
-        if (ext != ".h" && ext != ".hpp" && ext != ".cpp" && ext != ".rc") {
-            continue;
-        }
-
-        const std::string content = ToLowerAscii(ReadAllText(entry.path()));
-        const std::string rel = std::filesystem::relative(entry.path(), root).generic_string();
-
-        for (const char* token : kGloballyForbidden) {
-            if (content.find(token) != std::string::npos) {
-                swiftshot::test::Fail(__FILE__, __LINE__, rel + " contains forbidden token: " + token);
+    const std::array<std::filesystem::path, 2> scanDirs = {srcDir, root / "tools"};
+    for (const auto& dir : scanDirs) {
+        if (!std::filesystem::exists(dir)) continue;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            const auto ext = ToLowerAscii(entry.path().extension().string());
+            if (ext != ".h" && ext != ".hpp" && ext != ".cpp" && ext != ".rc") {
+                continue;
             }
-        }
 
-        const bool isUpdateService = (rel == "src/app/UpdateService.cpp");
-        if (!isUpdateService && content.find("winhttp") != std::string::npos) {
-            swiftshot::test::Fail(__FILE__, __LINE__, rel + " must not reference winhttp outside src/app/UpdateService.cpp");
+            const std::string content = ToLowerAscii(ReadAllText(entry.path()));
+            const std::string rel = std::filesystem::relative(entry.path(), root).generic_string();
+
+            for (const char* token : kGloballyForbidden) {
+                if (content.find(token) != std::string::npos) {
+                    swiftshot::test::Fail(__FILE__, __LINE__, rel + " contains forbidden token: " + token);
+                }
+            }
+
+            const bool isUpdateService = (rel == "src/app/UpdateService.cpp");
+            if (!isUpdateService && content.find("winhttp") != std::string::npos) {
+                swiftshot::test::Fail(__FILE__, __LINE__, rel + " must not reference winhttp outside src/app/UpdateService.cpp");
+            }
         }
     }
 

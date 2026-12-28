@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <ShlObj.h>
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -46,7 +47,19 @@ std::wstring GetDefaultPicturesSwiftShot() {
         CoTaskMemFree(rawPath);
         return result;
     }
+    wchar_t envBuf[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::wstring(envBuf, len) + L"\\Pictures\\SwiftShot";
+    }
     return L"C:\\Pictures\\SwiftShot";
+}
+
+std::string StripLineBreaks(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](char c) {
+        return c == '\r' || c == '\n';
+    }), s.end());
+    return s;
 }
 
 std::string Trim(std::string_view sv) {
@@ -112,7 +125,7 @@ AppSettings SettingsStore::Load() const {
                 settings.hotkeyModifiers = static_cast<uint32_t>(std::stoul(val)) & kValidModMask;
             } else if (key == "hotkeyVirtualKey") {
                 const uint32_t vk = static_cast<uint32_t>(std::stoul(val));
-                if (vk != 0) {
+                if (vk > 0 && vk <= 0xFEu) {
                     settings.hotkeyVirtualKey = vk;
                 }
             } else if (key == "saveDirectory" && !val.empty()) {
@@ -150,16 +163,16 @@ bool SettingsStore::Save(const AppSettings& settings) const {
     const auto tmpPath = _filePath.wstring() + L".tmp";
     bool wroteOk = false;
     {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        std::ofstream out(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
         if (out.is_open()) {
             out << "hotkeyModifiers=" << settings.hotkeyModifiers << "\n";
             out << "hotkeyVirtualKey=" << settings.hotkeyVirtualKey << "\n";
-            out << "saveDirectory=" << WideToUtf8(settings.saveDirectory) << "\n";
+            out << "saveDirectory=" << StripLineBreaks(WideToUtf8(settings.saveDirectory)) << "\n";
             out << "defaultFormat=" << (settings.defaultFormat == ImageFormat::Jpg ? "JPG" : "PNG") << "\n";
             out << "startWithWindows=" << (settings.startWithWindows ? "1" : "0") << "\n";
             out << "showNotifications=" << (settings.showNotifications ? "1" : "0") << "\n";
             out << "autoUpdateOnStartup=" << (settings.autoUpdateOnStartup ? "1" : "0") << "\n";
-            out << "defaultColorHex=" << settings.defaultColorHex << "\n";
+            out << "defaultColorHex=" << StripLineBreaks(settings.defaultColorHex) << "\n";
             out.flush();
             wroteOk = out.good();
         }

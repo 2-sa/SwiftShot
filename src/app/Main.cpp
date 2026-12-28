@@ -33,15 +33,32 @@ constexpr UINT kMsgInstallFinished = WM_APP + 22;
 constexpr UINT kMsgSyncAvailableUpdate = WM_APP + 23;
 constexpr UINT kMsgSilentInstallReady = WM_APP + 24;
 constexpr UINT_PTR kTimerRetryTray = 2;
+constexpr UINT_PTR kTimerDeferredCapture = 3;
 constexpr std::array<UINT, 5> kTrayRetryDelaysMs = {1000, 2000, 4000, 8000, 15000};
 UINT g_msgTaskbarCreated = 0;
+
+struct PendingSilentUpdate {
+    std::wstring path;
+    std::string sha256;
+};
 
 struct SharedWorkerState {
     std::mutex mtx;
     HWND hwnd = nullptr;
+    HANDLE exitEvent = nullptr;
     bool exiting = false;
     std::atomic<bool> updateBusy{false};
     UpdateService updater;
+
+    SharedWorkerState() {
+        exitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~SharedWorkerState() {
+        if (exitEvent) {
+            CloseHandle(exitEvent);
+            exitEvent = nullptr;
+        }
+    }
 };
 
 struct AppState {
@@ -55,10 +72,40 @@ struct AppState {
     std::unique_ptr<SettingsWindow> settingsWin;
 
     std::optional<UpdateReleaseInfo> availableUpdate;
+    std::optional<PendingSilentUpdate> pendingSilentUpdate;
+    bool deferredCaptureFullScreen = false;
     size_t trayRetryAttempt = 0;
 };
 
 AppState* g_app = nullptr;
+
+void TryRunPendingSilentInstall() {
+    if (!g_app || !g_app->pendingSilentUpdate || g_app->overlay || g_app->settingsWin) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_app->shared->mtx);
+        if (g_app->shared->exiting) {
+            return;
+        }
+    }
+    PendingSilentUpdate pending = std::move(*g_app->pendingSilentUpdate);
+    g_app->pendingSilentUpdate.reset();
+    // Respect user opt-out if they disabled auto-update while Settings was open.
+    if (!g_app->settings.autoUpdateOnStartup) {
+        return;
+    }
+    if (g_app->shared->updateBusy.exchange(true)) {
+        return;
+    }
+    // Re-verify SHA-256 right before execution to eliminate deferred TOCTOU window.
+    if (UpdateService::VerifyFileSha256(pending.path, pending.sha256)
+        && g_app->shared->updater.LaunchInstaller(pending.path, true)) {
+        PostQuitMessage(0);
+    } else {
+        g_app->shared->updateBusy.store(false);
+    }
+}
 
 std::wstring GetCurrentExePath() {
     std::wstring buf(MAX_PATH, L'\0');
@@ -119,9 +166,16 @@ void DeleteWString(LPARAM lp) {
     delete reinterpret_cast<std::wstring*>(lp);
 }
 
+void DeletePendingSilentUpdate(LPARAM lp) {
+    delete reinterpret_cast<PendingSilentUpdate*>(lp);
+}
+
 void StartCapture(bool fullScreen = false) {
     if (!g_app || g_app->overlay) {
         return;
+    }
+    if (g_app->shared && g_app->shared->hwnd) {
+        KillTimer(g_app->shared->hwnd, kTimerDeferredCapture);
     }
 
     IntRect bounds;
@@ -139,6 +193,7 @@ void StartCapture(bool fullScreen = false) {
             if (g_app) {
                 g_app->overlay.reset();
                 TrimWorkingSet();
+                TryRunPendingSilentInstall();
             }
         },
         [](const std::wstring& title, const std::wstring& msg) {
@@ -148,6 +203,8 @@ void StartCapture(bool fullScreen = false) {
 
     if (!g_app->overlay->Show()) {
         g_app->overlay.reset();
+        TrimWorkingSet();
+        TryRunPendingSilentInstall();
     }
 }
 
@@ -162,12 +219,13 @@ void TriggerInstallAsync(const UpdateReleaseInfo& release, bool silent = false) 
 
     std::thread([shared, release, silent]() {
         std::wstring installerPath;
+        std::string verifiedSha;
         std::wstring error;
-        const bool ok = shared->updater.DownloadAndVerifyInstaller(release, {}, installerPath, error);
+        const bool ok = shared->updater.DownloadAndVerifyInstaller(release, {}, installerPath, verifiedSha, error);
         if (silent) {
             if (ok) {
-                auto* pathPtr = new std::wstring(std::move(installerPath));
-                PostToMain(shared, kMsgSilentInstallReady, 0, reinterpret_cast<LPARAM>(pathPtr), DeleteWString);
+                auto* pendingPtr = new PendingSilentUpdate{std::move(installerPath), std::move(verifiedSha)};
+                PostToMain(shared, kMsgSilentInstallReady, 0, reinterpret_cast<LPARAM>(pendingPtr), DeletePendingSilentUpdate);
             } else {
                 shared->updateBusy.store(false);
             }
@@ -186,15 +244,17 @@ void TriggerInstallAsync(const UpdateReleaseInfo& release, bool silent = false) 
 }
 
 void OnTrayUpdateClick() {
-    if (!g_app || g_app->shared->updateBusy.load()) {
+    if (!g_app) {
         return;
     }
     if (g_app->availableUpdate) {
         TriggerInstallAsync(*g_app->availableUpdate);
         return;
     }
+    if (g_app->shared->updateBusy.exchange(true)) {
+        return;
+    }
 
-    g_app->shared->updateBusy.store(true);
     g_app->tray.SetUpdateBusy(true, L"جارٍ التحقق...");
     std::shared_ptr<SharedWorkerState> shared = g_app->shared;
 
@@ -228,7 +288,8 @@ void OpenSettings() {
                 return false;
             }
             std::wstring path;
-            const bool ok = shared->updater.DownloadAndVerifyInstaller(rel, prog, path, outErr);
+            std::string verifiedSha;
+            const bool ok = shared->updater.DownloadAndVerifyInstaller(rel, prog, path, verifiedSha, outErr);
             if (ok) {
                 if (shared->updater.LaunchInstaller(path)) {
                     PostToMain(shared, kMsgInstallFinished, 1, 0);
@@ -265,6 +326,7 @@ void OpenSettings() {
             if (g_app) {
                 g_app->settingsWin.reset();
                 TrimWorkingSet();
+                TryRunPendingSilentInstall();
             }
         });
 
@@ -300,6 +362,13 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             SetTimer(hwnd, kTimerRetryTray, kTrayRetryDelaysMs[g_app->trayRetryAttempt], nullptr);
                         }
                     }
+                }
+                return 0;
+            }
+            if (wParam == kTimerDeferredCapture) {
+                KillTimer(hwnd, kTimerDeferredCapture);
+                if (g_app) {
+                    StartCapture(g_app->deferredCaptureFullScreen);
                 }
                 return 0;
             }
@@ -339,8 +408,21 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             break;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
-                case TrayIconService::CmdCapture: StartCapture(false); return 0;
-                case TrayIconService::CmdCaptureFullScreen: StartCapture(true); return 0;
+                case TrayIconService::CmdCapture:
+                    if (g_app) {
+                        g_app->tray.CloseMenu();
+                        g_app->deferredCaptureFullScreen = false;
+                        // Give DWM a moment (~90ms) to finish clearing the tray menu/shadow before BitBlt.
+                        SetTimer(hwnd, kTimerDeferredCapture, 90, nullptr);
+                    }
+                    return 0;
+                case TrayIconService::CmdCaptureFullScreen:
+                    if (g_app) {
+                        g_app->tray.CloseMenu();
+                        g_app->deferredCaptureFullScreen = true;
+                        SetTimer(hwnd, kTimerDeferredCapture, 90, nullptr);
+                    }
+                    return 0;
                 case TrayIconService::CmdSettings: OpenSettings(); return 0;
                 case TrayIconService::CmdUpdate: OnTrayUpdateClick(); return 0;
                 case TrayIconService::CmdExit: PostQuitMessage(0); return 0;
@@ -368,16 +450,26 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case kMsgSilentInstallReady: {
-            auto* path = reinterpret_cast<std::wstring*>(lParam);
+            auto* pending = reinterpret_cast<PendingSilentUpdate*>(lParam);
             if (g_app) {
-                if (path && !path->empty() && !g_app->overlay && !g_app->settingsWin
-                    && g_app->shared->updater.LaunchInstaller(*path, true)) {
-                    PostQuitMessage(0);
+                if (pending && !pending->path.empty() && g_app->settings.autoUpdateOnStartup) {
+                    if (!g_app->overlay && !g_app->settingsWin) {
+                        if (UpdateService::VerifyFileSha256(pending->path, pending->sha256)
+                            && g_app->shared->updater.LaunchInstaller(pending->path, true)) {
+                            PostQuitMessage(0);
+                        } else {
+                            g_app->shared->updateBusy.store(false);
+                        }
+                    } else {
+                        // Defer until overlay/settings close and release updateBusy so manual updates aren't blocked.
+                        g_app->pendingSilentUpdate = std::move(*pending);
+                        g_app->shared->updateBusy.store(false);
+                    }
                 } else {
                     g_app->shared->updateBusy.store(false);
                 }
             }
-            delete path;
+            delete pending;
             TrimWorkingSet();
             return 0;
         }
@@ -505,26 +597,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
     }
 
-    // Silent background update check 5 seconds after startup (1 retry after 20s if network isn't up yet).
-    std::shared_ptr<SharedWorkerState> shared = state.shared;
-    std::thread([shared]() {
-        Sleep(5000);
-        {
-            std::lock_guard<std::mutex> lock(shared->mtx);
-            if (shared->exiting) return;
-        }
-        UpdateCheckResult result = shared->updater.CheckForUpdate();
-        if (result.status == UpdateCheckStatus::Error) {
-            Sleep(20000);
+    // Silent background update check 5 seconds after startup ONLY when auto-update on startup is enabled.
+    if (state.settings.autoUpdateOnStartup) {
+        std::shared_ptr<SharedWorkerState> shared = state.shared;
+        std::thread([shared]() {
+            if (shared->exitEvent && WaitForSingleObject(shared->exitEvent, 5000) == WAIT_OBJECT_0) {
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(shared->mtx);
                 if (shared->exiting) return;
             }
-            result = shared->updater.CheckForUpdate();
-        }
-        auto* res = new UpdateCheckResult(std::move(result));
-        PostToMain(shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
-    }).detach();
+            UpdateCheckResult result = shared->updater.CheckForUpdate();
+            if (result.status == UpdateCheckStatus::Error) {
+                if (shared->exitEvent && WaitForSingleObject(shared->exitEvent, 20000) == WAIT_OBJECT_0) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(shared->mtx);
+                    if (shared->exiting) return;
+                }
+                result = shared->updater.CheckForUpdate();
+            }
+            auto* res = new UpdateCheckResult(std::move(result));
+            PostToMain(shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
+        }).detach();
+    }
 
     TrimWorkingSet();
 
@@ -534,16 +632,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    HWND hiddenHwnd = nullptr;
     {
         std::lock_guard<std::mutex> lock(state.shared->mtx);
         state.shared->exiting = true;
+        hiddenHwnd = state.shared->hwnd;
         state.shared->hwnd = nullptr;
     }
+    if (state.shared->exitEvent) {
+        SetEvent(state.shared->exitEvent);
+    }
+    state.pendingSilentUpdate.reset();
+    g_app = nullptr;
     state.overlay.reset();
     state.settingsWin.reset();
     state.hotkey.Unregister();
     state.tray.Destroy();
-    g_app = nullptr;
+    if (hiddenHwnd && IsWindow(hiddenHwnd)) {
+        DestroyWindow(hiddenHwnd);
+    }
 
     CoUninitialize();
     ReleaseMutex(mutex);

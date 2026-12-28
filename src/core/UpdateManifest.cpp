@@ -137,6 +137,7 @@ private:
         out.clear();
         while (_pos < _in.size()) {
             const char c = _in[_pos++];
+            if (static_cast<unsigned char>(c) < 0x20) return false;
             if (c == '"') return true;
             if (c == '\\') {
                 if (_pos >= _in.size()) return false;
@@ -150,12 +151,24 @@ private:
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
-                    case 'u':
+                    case 'u': {
                         if (_pos + 4 > _in.size()) return false;
-                        // Skip 4 hex digits safely (emit '?' for non-ASCII BMP escapes in metadata).
-                        _pos += 4;
-                        out.push_back('?');
+                        uint32_t code = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = _in[_pos++];
+                            if (!IsHexChar(h)) return false;
+                            code <<= 4;
+                            if (h >= '0' && h <= '9') code |= static_cast<uint32_t>(h - '0');
+                            else if (h >= 'a' && h <= 'f') code |= static_cast<uint32_t>(10 + (h - 'a'));
+                            else code |= static_cast<uint32_t>(10 + (h - 'A'));
+                        }
+                        if (code >= 0x20 && code <= 0x7E) {
+                            out.push_back(static_cast<char>(code));
+                        } else {
+                            out.push_back('?');
+                        }
                         break;
+                    }
                     default: return false;
                 }
             } else {
@@ -284,19 +297,23 @@ bool SemVer::TryParse(std::string_view text, SemVer& out) noexcept {
         return false;
     }
 
-    std::vector<std::string_view> parts;
+    std::array<std::string_view, 4> parts{};
+    size_t partCount = 0;
     size_t start = 0;
     while (start <= text.size()) {
+        if (partCount >= parts.size()) {
+            return false;
+        }
         const size_t dot = text.find('.', start);
         if (dot == std::string_view::npos) {
-            parts.push_back(text.substr(start));
+            parts[partCount++] = text.substr(start);
             break;
         }
-        parts.push_back(text.substr(start, dot - start));
+        parts[partCount++] = text.substr(start, dot - start);
         start = dot + 1;
     }
 
-    if (parts.size() < 2 || parts.size() > 4) {
+    if (partCount < 2) {
         return false;
     }
 
@@ -306,10 +323,10 @@ bool SemVer::TryParse(std::string_view text, SemVer& out) noexcept {
     if (!ParsePositiveInt(parts[0], maj) || !ParsePositiveInt(parts[1], min)) {
         return false;
     }
-    if (parts.size() >= 3 && !ParsePositiveInt(parts[2], pat)) {
+    if (partCount >= 3 && !ParsePositiveInt(parts[2], pat)) {
         return false;
     }
-    if (parts.size() == 4) {
+    if (partCount == 4) {
         int rev = 0;
         if (!ParsePositiveInt(parts[3], rev)) {
             return false;

@@ -1,4 +1,5 @@
 #include "app/SettingsWindow.hpp"
+#include "app/Resource.h"
 
 #include <ShObjIdl.h>
 #include <dwmapi.h>
@@ -117,6 +118,8 @@ bool SettingsWindow::Show(HWND owner) {
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = WindowProc;
         wc.hInstance = hInst;
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_SWIFTSHOT));
+        wc.hIconSm = wc.hIcon;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
         wc.hbrBackground = s_bgBrush;
@@ -349,6 +352,14 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             break;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            // Windows delivers PrintScreen (VK_SNAPSHOT) only on KEYUP, never KEYDOWN.
+            if (_listeningHotkey && wParam == VK_SNAPSHOT) {
+                OnKeyDown(wParam);
+                return 0;
+            }
+            break;
         case MsgUpdateCheckDone: {
             auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
             _updateBusy = false;
@@ -397,6 +408,12 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             ApplyDpiScale(newDpi);
             return 0;
         }
+        case WM_CLOSE:
+            if (_modalDialogOpen) {
+                return 0;
+            }
+            CloseDialog();
+            return 0;
         case WM_NCDESTROY: {
             SetListeningHotkey(false);
             {
@@ -471,7 +488,7 @@ void SettingsWindow::ApplyDpiScale(UINT dpi) {
 }
 
 void SettingsWindow::Render() {
-    if (!CreateDeviceResources()) return;
+    if (!CreateDeviceResources() || !_rt || !_brush) return;
     _rt->BeginDraw();
     _rt->SetTransform(D2D1::Matrix3x2F::Scale(_dpiScale, _dpiScale));
     _rt->Clear(Hex(0x1E1F22));
@@ -555,7 +572,8 @@ void SettingsWindow::Render() {
         drawTxt(L"اختصار الالتقاط", Rc(16, 94, 388, 22), _smallFmt.Get(), Hex(0x949BA4));
         fillRound(kHotkeyBox, 8.0f, Hex(0x2B2D31));
         strokeRound(kHotkeyBox, 8.0f, _listeningHotkey ? Hex(0x5865F2) : Hex(0x313338), 1.5f);
-        drawTxt(FormatHotkey(_settings.hotkeyModifiers, _settings.hotkeyVirtualKey), kHotkeyBox, _centerFmt.Get(), Hex(0xF2F3F5));
+        const std::wstring isolatedHotkey = L"\u2066" + FormatHotkey(_settings.hotkeyModifiers, _settings.hotkeyVirtualKey) + L"\u2069";
+        drawTxt(isolatedHotkey, kHotkeyBox, _centerFmt.Get(), Hex(0xF2F3F5));
 
         fillRound(kResetBtn, 8.0f, Hex(0x2B2D31));
         strokeRound(kResetBtn, 8.0f, Hex(0x313338));
@@ -726,6 +744,9 @@ void SettingsWindow::OnKeyDown(WPARAM vk) {
 }
 
 void SettingsWindow::BrowseFolder() {
+    if (_modalDialogOpen) {
+        return;
+    }
     ComPtr<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
         return;
@@ -734,7 +755,19 @@ void SettingsWindow::BrowseFolder() {
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
     dlg->SetTitle(L"اختر مجلد الحفظ الافتراضي");
-    if (SUCCEEDED(dlg->Show(_hwnd))) {
+
+    std::shared_ptr<AliveState> alive = _aliveState;
+    _modalDialogOpen = true;
+    const HRESULT showHr = dlg->Show(_hwnd);
+    {
+        std::lock_guard<std::mutex> lock(alive->mtx);
+        if (!alive->alive) {
+            return;
+        }
+    }
+    _modalDialogOpen = false;
+
+    if (SUCCEEDED(showHr)) {
         ComPtr<IShellItem> item;
         if (SUCCEEDED(dlg->GetResult(&item))) {
             PWSTR raw = nullptr;
@@ -801,6 +834,7 @@ void SettingsWindow::TriggerUpdateButton() {
 }
 
 void SettingsWindow::CommitSave() {
+    SetListeningHotkey(false);
     if (_saveDirEdit) {
         const int len = GetWindowTextLengthW(_saveDirEdit);
         std::wstring dir;

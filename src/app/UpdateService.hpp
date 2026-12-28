@@ -37,7 +37,9 @@ public:
         const UpdateReleaseInfo& release,
         const std::function<void(int)>& onProgress,
         std::wstring& outInstallerPath,
+        std::string& outVerifiedSha256,
         std::wstring& outError) const;
+    static bool VerifyFileSha256(const std::wstring& filePath, const std::string& expectedShaHexLower);
     bool LaunchInstaller(const std::wstring& installerPath, bool silent = false) const;
 
 private:

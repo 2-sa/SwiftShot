@@ -120,7 +120,7 @@ void EnsureRt(SplashState& s) {
 
 void RenderSplash(SplashState& s) {
     EnsureRt(s);
-    if (!s.rt) return;
+    if (!s.rt || !s.brush) return;
 
     s.rt->BeginDraw();
     s.rt->SetTransform(D2D1::Matrix3x2F::Scale(s.dpiScale, s.dpiScale));
@@ -243,10 +243,39 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     g_state->status = g_state->uninstallMode ? L"تعذّرت الإزالة" : L"تعذّر التثبيت";
                     g_state->errorText = L"خطأ في خطوة: " + r->stepLabel;
                     g_state->errorDetail = r->errorDetail;
+                    if (g_state->uninstallMode && g_state->height < 250) {
+                        g_state->height = 250;
+                        const int physW = static_cast<int>(g_state->width * g_state->dpiScale);
+                        const int physH = static_cast<int>(g_state->height * g_state->dpiScale);
+                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, physW, physH, SWP_NOMOVE | SWP_NOACTIVATE);
+                        g_state->iconBmp.Reset();
+                        g_state->brush.Reset();
+                        g_state->rt.Reset();
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             }
             delete r;
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            const UINT newDpi = HIWORD(wParam);
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (g_state && newDpi > 0) {
+                g_state->dpiScale = static_cast<float>(newDpi) / 96.0f;
+                if (suggested) {
+                    SetWindowPos(
+                        hwnd, HWND_TOPMOST,
+                        suggested->left, suggested->top,
+                        suggested->right - suggested->left,
+                        suggested->bottom - suggested->top,
+                        SWP_NOACTIVATE);
+                }
+                g_state->iconBmp.Reset();
+                g_state->brush.Reset();
+                g_state->rt.Reset();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         case WM_CLOSE:
@@ -276,6 +305,21 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
+    HANDLE setupMutex = CreateMutexW(nullptr, TRUE, L"Local\\SwiftShot_Setup_Mutex");
+    if (!setupMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (setupMutex) CloseHandle(setupMutex);
+        return 0;
+    }
+    struct MutexGuard {
+        HANDLE h;
+        ~MutexGuard() {
+            if (h) {
+                ReleaseMutex(h);
+                CloseHandle(h);
+            }
+        }
+    } mutexGuard{setupMutex};
+
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     // Headless silent self-update mode (no splash window, zero interruption).
     if (lpCmdLine && wcsstr(lpCmdLine, L"--silent") != nullptr && wcsstr(lpCmdLine, L"--uninstall") == nullptr) {

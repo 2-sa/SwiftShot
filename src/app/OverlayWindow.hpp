@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 
 namespace swiftshot {
@@ -43,9 +44,21 @@ private:
     void EnsureColorPickerBitmaps();
     void UpdateColorFromSv(int x, int y);
     void UpdateColorFromHue(int y);
-    void RenderAnnotation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const AnnotationItem& item, float offsetX, float offsetY);
+    void RenderAnnotation(
+        ID2D1RenderTarget* rt,
+        ID2D1SolidColorBrush* brush,
+        const AnnotationItem& item,
+        float offsetX,
+        float offsetY,
+        const IntRect& clipBounds);
     void DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool active);
     void DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool enabled);
+    void EnsureAnnotationTextFormat(float fontSize);
+    void UpdateInlineTextDirection();
+    const PixelBuffer& ActiveBuffer() const noexcept { return _workingBuffer.empty() ? _capture : _workingBuffer; }
+    bool EnsureWorkingBuffer();
+    int Scaled(int logical) const noexcept;
+    float ScaledF(float logical) const noexcept;
 
     void OnLButtonDown(int x, int y);
     void OnMouseMove(int x, int y);
@@ -88,6 +101,7 @@ private:
     WNDPROC _origTextEditProc = nullptr;
     HFONT _textEditFont = nullptr;
     HBRUSH _textEditBg = nullptr;
+    HBRUSH _textEditLightBg = nullptr;
     HCURSOR _penCursor = nullptr;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> _d2dFactory;
@@ -99,8 +113,15 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> _brush;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> _dashedStroke;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> _roundStroke;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> _penGlyphGeom;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> _hlBodyGeom;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> _hlTipGeom;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _badgeFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _annotationTextFormat;
+    float _annotationTextFormatSize = 0.0f;
+    float _uiScale = 1.0f;
+    float _textEditFontScale = 0.0f;
+    bool _captureBitmapFailed = false;
 
     bool _initialFullScreen = false;
     bool _hasSelection = false;
@@ -133,8 +154,11 @@ private:
     UndoRedoStack _undoStack;
     std::optional<AnnotationItem> _activeItem;
     POINT _inlineTextPos{};
+    int _inlineTextWidth = 220;
+    bool _inlineTextRtl = false;
     bool _modalDialogOpen = false;
     bool _closing = false;
+    std::shared_ptr<bool> _alive = std::make_shared<bool>(true);
 };
 
 } // namespace swiftshot

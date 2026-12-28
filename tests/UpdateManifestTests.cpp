@@ -71,4 +71,38 @@ SWIFTSHOT_TEST(TryFindExpectedSha256_HandlesCrlfUppercaseAndMissing) {
     ASSERT_EQ(found, std::string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
     ASSERT_FALSE(GitHubReleaseParser::TryFindExpectedSha256(sums, "Missing.exe", found));
     ASSERT_FALSE(GitHubReleaseParser::TryFindExpectedSha256("short  SwiftShot-Setup.exe\n", "SwiftShot-Setup.exe", found));
+
+    // Binary mode '*' prefix must also match.
+    const std::string binarySums =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *SwiftShot-Setup.exe\n";
+    ASSERT_TRUE(GitHubReleaseParser::TryFindExpectedSha256(binarySums, "SwiftShot-Setup.exe", found));
+    ASSERT_EQ(found, std::string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+}
+
+SWIFTSHOT_TEST(SemVer_RejectsExcessiveDotsWithoutAllocating) {
+    SemVer ver{};
+    ASSERT_FALSE(SemVer::TryParse(std::string(5000, '.'), ver));
+    ASSERT_FALSE(SemVer::TryParse("1.2.3.4.5", ver));
+}
+
+SWIFTSHOT_TEST(TryParseLatestRelease_RejectsControlCharsAndValidatesUnicodeEscapes) {
+    UpdateReleaseInfo info;
+    std::string withCtrl = R"({"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[]})";
+    withCtrl.insert(withCtrl.find("v1.2.3") + 1, 1, '\x01');
+    ASSERT_FALSE(GitHubReleaseParser::TryParseLatestRelease(withCtrl, info));
+
+    ASSERT_FALSE(GitHubReleaseParser::TryParseLatestRelease(
+        R"({"tag_name":"v1.\uZZZZ","draft":false,"prerelease":false,"assets":[]})", info));
+
+    const char* validEsc = R"({
+        "tag_name": "v1.2.4",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {"name": "SwiftShot-Setup.exe", "size": 100, "browser_download_url": "https://github.com/2-sa/SwiftShot/releases/download/v1.2.4/SwiftShot-Setup.exe?a=1\u0026b=2"}
+        ]
+    })";
+    ASSERT_TRUE(GitHubReleaseParser::TryParseLatestRelease(validEsc, info));
+    ASSERT_EQ(info.assets.size(), static_cast<size_t>(1));
+    ASSERT_TRUE(info.assets[0].downloadUrl.find("a=1&b=2") != std::string::npos);
 }

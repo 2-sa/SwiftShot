@@ -4,7 +4,6 @@
 
 #include <Windows.h>
 #include <bcrypt.h>
-#include <shellapi.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -54,6 +53,11 @@ bool CrackHttpsUrl(
     std::wstring& outHost,
     std::wstring& outPath,
     INTERNET_PORT& outPort) {
+    for (unsigned char ch : url) {
+        if (ch < 0x20) {
+            return false;
+        }
+    }
     if (!GitHubReleaseParser::IsAllowedGitHubHost(url)) {
         return false;
     }
@@ -117,6 +121,12 @@ bool SendValidatedGet(
             return false;
         }
         WinHttpSetTimeouts(session, connectTimeoutMs, connectTimeoutMs, connectTimeoutMs, receiveTimeoutMs);
+        // Ensure TLS 1.2+ is enabled even on older Windows 10 builds.
+        DWORD tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000u /* TLS 1.3 */;
+        if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags))) {
+            tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsFlags, sizeof(tlsFlags));
+        }
 
         WinHttpHandle connect(WinHttpConnect(session, host.c_str(), port, 0));
         if (!connect) {
@@ -250,7 +260,7 @@ bool HttpDownloadToFile(
         }
     }
 
-    std::ofstream out(destPath, std::ios::binary | std::ios::trunc);
+    std::ofstream out(std::filesystem::path(destPath), std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         outError = L"تعذّر حفظ ملف التحديث المؤقت.";
         return false;
@@ -311,7 +321,7 @@ bool HttpDownloadToFile(
 
 bool ComputeFileSha256Hex(const std::wstring& filePath, std::string& outHexLower) {
     outHexLower.clear();
-    std::ifstream in(filePath, std::ios::binary);
+    std::ifstream in(std::filesystem::path(filePath), std::ios::binary);
     if (!in.is_open()) {
         return false;
     }
@@ -329,17 +339,19 @@ bool ComputeFileSha256Hex(const std::wstring& filePath, std::string& outHexLower
         std::vector<UCHAR> hashObj(hashObjSize);
         if (BCryptCreateHash(alg, &hash, hashObj.data(), hashObjSize, nullptr, 0, 0) >= 0) {
             std::vector<char> buf(65536);
+            bool hashOk = true;
             while (in.good()) {
                 in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
                 const std::streamsize got = in.gcount();
                 if (got > 0) {
                     if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0) < 0) {
+                        hashOk = false;
                         break;
                     }
                 }
             }
             UCHAR digest[32]{};
-            if (in.eof() && BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+            if (hashOk && in.eof() && BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
                 char hex[65]{};
                 for (size_t i = 0; i < 32; ++i) {
                     std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
@@ -400,8 +412,10 @@ bool UpdateService::DownloadAndVerifyInstaller(
     const UpdateReleaseInfo& release,
     const std::function<void(int)>& onProgress,
     std::wstring& outInstallerPath,
+    std::string& outVerifiedSha256,
     std::wstring& outError) const {
     outInstallerPath.clear();
+    outVerifiedSha256.clear();
     outError.clear();
 
     const ReleaseAssetInfo* installerAsset = FindAsset(release, InstallerAssetName);
@@ -430,7 +444,17 @@ bool UpdateService::DownloadAndVerifyInstaller(
         return false;
     }
     const auto tempDir = baseTemp / "SwiftShotUpdates";
+    const DWORD preAttrs = GetFileAttributesW(tempDir.c_str());
+    if (preAttrs != INVALID_FILE_ATTRIBUTES && (preAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        outError = L"مجلد التحديث المؤقت غير آمن.";
+        return false;
+    }
     std::filesystem::create_directories(tempDir, ec);
+    const DWORD postAttrs = GetFileAttributesW(tempDir.c_str());
+    if (postAttrs == INVALID_FILE_ATTRIBUTES || (postAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        outError = L"تعذّر تجهيز مجلد التحديث المؤقت.";
+        return false;
+    }
 
     // Clean stale update installers so temp storage never accumulates.
     for (const auto& entry : std::filesystem::directory_iterator(tempDir, ec)) {
@@ -446,15 +470,23 @@ bool UpdateService::DownloadAndVerifyInstaller(
         return false;
     }
 
-    std::string actualSha;
-    if (!ComputeFileSha256Hex(destPath, actualSha) || actualSha != expectedSha) {
-        std::filesystem::remove(destPath, ec);
+    if (!VerifyFileSha256(destPath, expectedSha)) {
+        std::filesystem::remove(std::filesystem::path(destPath), ec);
         outError = L"فشل التحقق من سلامة الملف (SHA-256).";
         return false;
     }
 
     outInstallerPath = destPath;
+    outVerifiedSha256 = std::move(expectedSha);
     return true;
+}
+
+bool UpdateService::VerifyFileSha256(const std::wstring& filePath, const std::string& expectedShaHexLower) {
+    if (filePath.empty() || expectedShaHexLower.size() != 64) {
+        return false;
+    }
+    std::string actualSha;
+    return ComputeFileSha256Hex(filePath, actualSha) && actualSha == expectedShaHexLower;
 }
 
 bool UpdateService::LaunchInstaller(const std::wstring& installerPath, bool silent) const {
@@ -462,10 +494,34 @@ bool UpdateService::LaunchInstaller(const std::wstring& installerPath, bool sile
         return false;
     }
     const auto workDir = std::filesystem::path(installerPath).parent_path().wstring();
-    HINSTANCE res = ShellExecuteW(
-        nullptr, L"open", installerPath.c_str(), silent ? L"--silent" : nullptr,
-        workDir.empty() ? nullptr : workDir.c_str(), silent ? SW_HIDE : SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32;
+    std::wstring cmdLine = L"\"" + installerPath + L"\"";
+    if (silent) {
+        cmdLine += L" --silent";
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    if (silent) {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = silent ? CREATE_NO_WINDOW : 0;
+    if (!CreateProcessW(
+            installerPath.c_str(),
+            cmdLine.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            flags,
+            nullptr,
+            workDir.empty() ? nullptr : workDir.c_str(),
+            &si,
+            &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 
 } // namespace swiftshot

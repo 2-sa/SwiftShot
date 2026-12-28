@@ -17,7 +17,12 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"Cannot open input file.\n";
         return 2;
     }
-    const auto fileSize = static_cast<size_t>(in.tellg());
+    const std::streamoff rawPos = in.tellg();
+    if (rawPos <= 0) {
+        std::wcerr << L"Input file is empty or unreadable.\n";
+        return 2;
+    }
+    const auto fileSize = static_cast<size_t>(rawPos);
     in.seekg(0, std::ios::beg);
     std::vector<uint8_t> raw(fileSize);
     if (!in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fileSize))) {
@@ -32,7 +37,17 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     SIZE_T compressedSize = 0;
-    Compress(compressor, raw.data(), raw.size(), nullptr, 0, &compressedSize);
+    const BOOL sizeQueryOk = Compress(compressor, raw.data(), raw.size(), nullptr, 0, &compressedSize);
+    if (!sizeQueryOk && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        std::wcerr << L"Compress size query failed: " << GetLastError() << L"\n";
+        CloseCompressor(compressor);
+        return 5;
+    }
+    if (compressedSize == 0) {
+        std::wcerr << L"Compress returned zero buffer size.\n";
+        CloseCompressor(compressor);
+        return 5;
+    }
     std::vector<uint8_t> compressed(compressedSize);
     if (!Compress(compressor, raw.data(), raw.size(), compressed.data(), compressed.size(), &compressedSize)) {
         std::wcerr << L"Compress failed: " << GetLastError() << L"\n";

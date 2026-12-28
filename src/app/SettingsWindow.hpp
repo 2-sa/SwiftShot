@@ -90,6 +90,7 @@ private:
 
     int _activeTab = 0; // 0: عام, 1: الاختصارات, 2: الصيغة, 3: التحديث
     bool _listeningHotkey = false;
+    bool _modalDialogOpen = false;
     bool _updateBusy = false;
     std::wstring _updateStatus;
     std::shared_ptr<AliveState> _aliveState;

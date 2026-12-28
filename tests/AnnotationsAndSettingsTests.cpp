@@ -172,3 +172,41 @@ SWIFTSHOT_TEST(ToolbarPositioner_TrayMenuRespectsAllFourTaskbarEdges) {
     ASSERT_EQ(rTop.y, workTop.y + gap);
     ASSERT_TRUE(rTop.x >= workTop.x + gap && rTop.right() <= workTop.right() - gap);
 }
+
+SWIFTSHOT_TEST(ToolbarPositioner_HandlesNegativeMultiMonitorCoords) {
+    const IntRect leftMonitor{-1920, -1080, 1920, 1080};
+    const IntRect sel{-1500, -800, 400, 300};
+    const auto layout = ToolbarPositioner::Compute(sel, leftMonitor, 142, 38, 38, 302);
+    ASSERT_TRUE(layout.horizontalRect.x >= leftMonitor.x && layout.horizontalRect.right() <= leftMonitor.right());
+    ASSERT_TRUE(layout.horizontalRect.y >= leftMonitor.y && layout.horizontalRect.bottom() <= leftMonitor.bottom());
+    ASSERT_TRUE(layout.verticalRect.x >= leftMonitor.x && layout.verticalRect.right() <= leftMonitor.right());
+    ASSERT_TRUE(layout.verticalRect.y >= leftMonitor.y && layout.verticalRect.bottom() <= leftMonitor.bottom());
+}
+
+SWIFTSHOT_TEST(SettingsStore_SanitizesInvalidVkAndLineBreaks) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "swiftshot_test_sanitize";
+    std::filesystem::remove_all(tmpDir);
+    const auto path = tmpDir / "settings.json";
+    SettingsStore store(path);
+
+    AppSettings s = AppSettings::CreateDefault();
+    s.saveDirectory = L"C:\\Shots\r\nstartWithWindows=0";
+    s.defaultColorHex = "#5865F2\n";
+    s.startWithWindows = true;
+    ASSERT_TRUE(store.Save(s));
+
+    const AppSettings loaded = store.Load();
+    ASSERT_TRUE(loaded.startWithWindows);
+    ASSERT_TRUE(loaded.saveDirectory.find(L'\n') == std::wstring::npos);
+    ASSERT_TRUE(loaded.saveDirectory.find(L'\r') == std::wstring::npos);
+    ASSERT_EQ(loaded.defaultColorHex, std::string("#5865F2"));
+
+    {
+        std::ofstream badVk(path, std::ios::binary | std::ios::trunc);
+        badVk << "hotkeyVirtualKey=999\n";
+    }
+    const AppSettings clamped = store.Load();
+    ASSERT_EQ(clamped.hotkeyVirtualKey, static_cast<uint32_t>(0x2C));
+
+    std::filesystem::remove_all(tmpDir);
+}
