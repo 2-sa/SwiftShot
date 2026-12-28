@@ -379,6 +379,7 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             _draggingSv = false;
             _draggingHue = false;
             _isSelecting = false;
+            _pendingReselect = false;
             _isMovingSelection = false;
             _activeResizeHandle = -1;
             if (_isDrawing) {
@@ -1095,19 +1096,26 @@ int OverlayWindow::HitTestResizeHandle(int x, int y) const {
     const int r = _selection.right();
     const int b = _selection.bottom();
 
-    // 1) Check 4 corners first (±8px) so corners always win over edges.
-    constexpr int kCornerTol = 8;
-    if (std::abs(x - l) <= kCornerTol && std::abs(y - t) <= kCornerTol) return 0; // Top-Left
-    if (std::abs(x - r) <= kCornerTol && std::abs(y - t) <= kCornerTol) return 2; // Top-Right
-    if (std::abs(x - r) <= kCornerTol && std::abs(y - b) <= kCornerTol) return 4; // Bottom-Right
-    if (std::abs(x - l) <= kCornerTol && std::abs(y - b) <= kCornerTol) return 6; // Bottom-Left
+    // Generous outward grab zone so resizing never misses into an outside click,
+    // while capping inward reach so small selections stay movable/drawable.
+    constexpr int kCornerOut = 14;
+    constexpr int kEdgeOut = 10;
+    const int cornerInX = std::min(8, _selection.width / 3);
+    const int cornerInY = std::min(8, _selection.height / 3);
+    const int edgeInX = std::min(6, _selection.width / 4);
+    const int edgeInY = std::min(6, _selection.height / 4);
 
-    // 2) Check full length of all 4 border edges (±6px).
-    constexpr int kEdgeTol = 6;
-    if (x >= l && x <= r && std::abs(y - t) <= kEdgeTol) return 1; // Top
-    if (y >= t && y <= b && std::abs(x - r) <= kEdgeTol) return 3; // Right
-    if (x >= l && x <= r && std::abs(y - b) <= kEdgeTol) return 5; // Bottom
-    if (y >= t && y <= b && std::abs(x - l) <= kEdgeTol) return 7; // Left
+    // 1) Check 4 corners first so corners always win over edges.
+    if (x >= l - kCornerOut && x <= l + cornerInX && y >= t - kCornerOut && y <= t + cornerInY) return 0; // Top-Left
+    if (x >= r - cornerInX && x <= r + kCornerOut && y >= t - kCornerOut && y <= t + cornerInY) return 2; // Top-Right
+    if (x >= r - cornerInX && x <= r + kCornerOut && y >= b - cornerInY && y <= b + kCornerOut) return 4; // Bottom-Right
+    if (x >= l - kCornerOut && x <= l + cornerInX && y >= b - cornerInY && y <= b + kCornerOut) return 6; // Bottom-Left
+
+    // 2) Check full length of all 4 border edges.
+    if (x >= l && x <= r && y >= t - kEdgeOut && y <= t + edgeInY) return 1; // Top
+    if (y >= t && y <= b && x >= r - edgeInX && x <= r + kEdgeOut) return 3; // Right
+    if (x >= l && x <= r && y >= b - edgeInY && y <= b + kEdgeOut) return 5; // Bottom
+    if (y >= t && y <= b && x >= l - kEdgeOut && x <= l + edgeInX) return 7; // Left
     return -1;
 }
 
@@ -1302,8 +1310,9 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
         return;
     }
 
-    // Safely ignore accidental clicks outside an active selection (never wipe drawings).
-    return;
+    // Defer re-selection until the user actually drags (>= 4×4 px), so a stray click never wipes drawings.
+    _pendingReselect = true;
+    SetCapture(_hwnd);
 }
 
 void OverlayWindow::OnMouseMove(int x, int y) {
@@ -1315,6 +1324,30 @@ void OverlayWindow::OnMouseMove(int x, int y) {
     }
     if (_draggingHue) {
         UpdateColorFromHue(y);
+        return;
+    }
+
+    if (_pendingReselect) {
+        const int dx = std::abs(x - _dragStart.x);
+        const int dy = std::abs(y - _dragStart.y);
+        if (dx < 4 || dy < 4) {
+            return;
+        }
+        _pendingReselect = false;
+        _isSelecting = true;
+        CancelInlineText();
+        const bool hadPixelate = std::any_of(
+            _undoStack.Items().begin(), _undoStack.Items().end(),
+            [](const AnnotationItem& item) { return item.tool == ToolKind::Pixelate; });
+        _undoStack.Clear();
+        if (hadPixelate) {
+            _workingBuffer = _capture.DeepCopy();
+            RebuildCaptureBitmap();
+        }
+        _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, x, y);
+        _hasSelection = !_selection.empty();
+        UpdateToolbarRects();
+        InvalidateRect(_hwnd, nullptr, FALSE);
         return;
     }
 
@@ -1406,6 +1439,11 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
     if (_draggingSv || _draggingHue) {
         _draggingSv = false;
         _draggingHue = false;
+        return;
+    }
+
+    if (_pendingReselect) {
+        _pendingReselect = false;
         return;
     }
 

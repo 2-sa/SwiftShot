@@ -105,6 +105,7 @@ private:
     bool _initialFullScreen = false;
     bool _hasSelection = false;
     bool _isSelecting = false;
+    bool _pendingReselect = false;
     bool _isDrawing = false;
     bool _isMovingSelection = false;
     int _activeResizeHandle = -1;
