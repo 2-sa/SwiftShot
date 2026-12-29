@@ -16,6 +16,8 @@ using swiftshot::SettingsStore;
 using swiftshot::ToolKind;
 using swiftshot::ToolbarPositioner;
 using swiftshot::UndoRedoStack;
+using swiftshot::Utf8ToWide;
+using swiftshot::WideToUtf8;
 
 SWIFTSHOT_TEST(ColorRgba_ParsesAndFormatsHex) {
     const ColorRgba c = ColorRgba::FromHex("#5865F2");
@@ -92,7 +94,8 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
 
     // Missing file returns defaults.
     const AppSettings def = store.Load();
-    ASSERT_EQ(def.hotkeyVirtualKey, static_cast<uint32_t>(0x2C));
+    ASSERT_EQ(def.hotkeyModifiers, AppSettings::kDefaultHotkeyModifiers);
+    ASSERT_EQ(def.hotkeyVirtualKey, AppSettings::kDefaultHotkeyVirtualKey);
     ASSERT_EQ(def.defaultFormat, ImageFormat::Png);
     ASSERT_TRUE(def.startWithWindows);
     ASSERT_TRUE(def.showNotifications);
@@ -137,7 +140,7 @@ SWIFTSHOT_TEST(SettingsStore_RoundTripsArabicPathsAndHandlesCorruptFile) {
         bad << "garbage_line_without_equals\n";
     }
     const AppSettings recovered = store.Load();
-    ASSERT_EQ(recovered.hotkeyVirtualKey, static_cast<uint32_t>(0x2C));
+    ASSERT_EQ(recovered.hotkeyVirtualKey, AppSettings::kDefaultHotkeyVirtualKey);
 
     std::filesystem::remove_all(tmpDir);
 }
@@ -206,7 +209,55 @@ SWIFTSHOT_TEST(SettingsStore_SanitizesInvalidVkAndLineBreaks) {
         badVk << "hotkeyVirtualKey=999\n";
     }
     const AppSettings clamped = store.Load();
-    ASSERT_EQ(clamped.hotkeyVirtualKey, static_cast<uint32_t>(0x2C));
+    ASSERT_EQ(clamped.hotkeyVirtualKey, AppSettings::kDefaultHotkeyVirtualKey);
 
     std::filesystem::remove_all(tmpDir);
+}
+
+SWIFTSHOT_TEST(SettingsStore_AllowsPlatformMinHotkeyVirtualKey) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "swiftshot_test_min_vk";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const auto path = tmpDir / "settings.ini";
+    SettingsStore store(path);
+
+    {
+        std::ofstream zeroVk(path, std::ios::binary | std::ios::trunc);
+        zeroVk << "hotkeyModifiers=" << (AppSettings::kModSuper | AppSettings::kModShift) << "\n";
+        zeroVk << "hotkeyVirtualKey=0\n";
+    }
+    const AppSettings loadedZero = store.Load();
+#ifdef __APPLE__
+    // On macOS, virtual keycode 0 is kVK_ANSI_A and must be accepted.
+    ASSERT_EQ(loadedZero.hotkeyVirtualKey, static_cast<uint32_t>(0));
+#else
+    // On Windows, 0 is not a valid virtual key and must fall back to the default.
+    ASSERT_EQ(loadedZero.hotkeyVirtualKey, AppSettings::kDefaultHotkeyVirtualKey);
+#endif
+
+    {
+        std::ofstream highVk(path, std::ios::binary | std::ios::trunc);
+        highVk << "hotkeyVirtualKey=999\n";
+    }
+    const AppSettings loadedHigh = store.Load();
+    ASSERT_EQ(loadedHigh.hotkeyVirtualKey, AppSettings::kDefaultHotkeyVirtualKey);
+
+    std::filesystem::remove_all(tmpDir);
+}
+
+SWIFTSHOT_TEST(WideUtf8_RoundTripsArabicAndUnicode) {
+    ASSERT_EQ(WideToUtf8(L""), std::string());
+    ASSERT_EQ(Utf8ToWide(""), std::wstring());
+
+    const std::wstring arabicPath = L"/Users/\u0627\u062E\u062A\u0628\u0627\u0631/Pictures/SwiftShot";
+    const std::string arabicUtf8 = WideToUtf8(arabicPath);
+    ASSERT_FALSE(arabicUtf8.empty());
+    ASSERT_EQ(Utf8ToWide(arabicUtf8), arabicPath);
+
+    const std::wstring mixed = L"SwiftShot \u2014 \u0644\u0642\u0637\u0629 \u0627\u0644\u0634\u0627\u0634\u0629 (100%): \U0001F4F7";
+    ASSERT_EQ(Utf8ToWide(WideToUtf8(mixed)), mixed);
+
+    // Invalid UTF-8 sequences must decode safely without throwing or crashing.
+    const std::wstring sanitized = Utf8ToWide(std::string_view("\xFF\xFE\xC0\xAF", 4));
+    ASSERT_FALSE(sanitized.empty());
 }
