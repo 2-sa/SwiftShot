@@ -879,6 +879,10 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             *alive = false;
         }
         onClosed = nullptr;
+        if (modalDialogOpen) {
+            [NSApp abortModal];
+            modalDialogOpen = false;
+        }
         ReleaseAndCloseAllWindows();
         ReleaseHeavyResources();
     }

@@ -84,7 +84,7 @@ jobs:
           codesign --force --deep --sign - "build/SwiftShot.app"
           codesign --verify --deep --strict "build/SwiftShot.app"
 
-          cp -R "build/SwiftShot.app" "dmg_stage/SwiftShot.app"
+          ditto "build/SwiftShot.app" "dmg_stage/SwiftShot.app"
           ln -s /Applications "dmg_stage/Applications"
           hdiutil create -volname "SwiftShot" -srcfolder dmg_stage -ov -format UDZO "publish/SwiftShot-macOS-arm64.dmg"
           shasum -a 256 "publish/SwiftShot-macOS-arm64.dmg" | awk '{print tolower($1) "  SwiftShot-macOS-arm64.dmg"}' > "publish/SHA256SUMS.macos.txt"

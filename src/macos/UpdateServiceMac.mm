@@ -366,7 +366,8 @@ bool SpawnDetachedSwapHelper(
         ::posix_spawn_file_actions_destroy(&actions);
         return false;
     }
-    const int flagsRc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    const int flagsRc = ::posix_spawnattr_setflags(
+        &attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
     const int pgrpRc = ::posix_spawnattr_setpgroup(&attr, 0);
     if (flagsRc != 0 || pgrpRc != 0) {
         ::posix_spawnattr_destroy(&attr);
@@ -419,6 +420,14 @@ bool IsRegularNonSymlinkFile(const std::filesystem::path& path, bool requireNonE
         return false;
     }
     return !requireNonEmpty || st.st_size > 0;
+}
+
+bool IsExecutableNonSymlinkFile(const std::filesystem::path& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    return st.st_size > 0 && (st.st_mode & 0111) != 0;
 }
 
 bool IsRealDirectory(const std::filesystem::path& path) {
@@ -592,6 +601,7 @@ void ReportDoneOnMain(
     BOOL _redirectRejected;
     BOOL _tooManyRedirects;
     BOOL _sizeExceeded;
+    BOOL _emptyDownload;
     BOOL _badStatusCode;
     BOOL _badResponseHost;
     BOOL _moveFailed;
@@ -629,6 +639,9 @@ void ReportDoneOnMain(
     }
     if (_sizeExceeded) {
         return "حجم ملف التحديث يتجاوز الحد المسموح.";
+    }
+    if (_emptyDownload) {
+        return "ملف التحديث فارغ أو تعذّر تنزيله.";
     }
     if (_badResponseHost) {
         return "رابط التحديث غير موثوق.";
@@ -801,8 +814,8 @@ void ReportDoneOnMain(
     didFinishDownloadingToURL:(NSURL*)location {
     (void)session;
 
-    if (_redirectRejected || _tooManyRedirects || _sizeExceeded || _badStatusCode
-        || _badResponseHost) {
+    if (_redirectRejected || _tooManyRedirects || _sizeExceeded || _emptyDownload
+        || _badStatusCode || _badResponseHost) {
         return;
     }
 
@@ -832,7 +845,11 @@ void ReportDoneOnMain(
         _moveFailed = YES;
         return;
     }
-    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > _maxBytes) {
+    if (st.st_size <= 0) {
+        _emptyDownload = YES;
+        return;
+    }
+    if (static_cast<uint64_t>(st.st_size) > _maxBytes) {
         _sizeExceeded = YES;
         return;
     }
@@ -868,8 +885,8 @@ void ReportDoneOnMain(
     didCompleteWithError:(NSError*)error {
     swiftshot::update_detail::SessionOutcome outcome;
 
-    if (error != nil || _redirectRejected || _tooManyRedirects || _sizeExceeded || _badStatusCode
-        || _badResponseHost || _moveFailed) {
+    if (error != nil || _redirectRejected || _tooManyRedirects || _sizeExceeded || _emptyDownload
+        || _badStatusCode || _badResponseHost || _moveFailed) {
         outcome.ok = false;
         outcome.errorMessageUtf8 = [self errorMessageForFlagsOrError:error];
         [self finishWithOutcome:std::move(outcome) session:session];
@@ -1119,7 +1136,7 @@ void VerifyAndInstallOnBackground(
 
         const std::filesystem::path stagedExe = stagedApp / "Contents" / "MacOS" / "SwiftShot";
         if (!update_detail::IsRealDirectory(stagedApp)
-            || !update_detail::IsRegularNonSymlinkFile(stagedExe, true)) {
+            || !update_detail::IsExecutableNonSymlinkFile(stagedExe)) {
             update_detail::ReportDoneOnMain(onDone, false, "تعذّر تجهيز نسخة التحديث.");
             return;
         }
@@ -1189,7 +1206,9 @@ void VerifyAndInstallOnBackground(
             if (onDoneCopy) {
                 onDoneCopy(
                     false,
-                    "حُفظ ملف التحديث وفُتح؛ اسحب SwiftShot إلى مجلد التطبيقات لإتمام التحديث.");
+                    savedToDownloads
+                        ? "حُفظ ملف التحديث وفُتح؛ اسحب SwiftShot إلى مجلد التطبيقات لإتمام التحديث."
+                        : "فُتح ملف التحديث؛ اسحب SwiftShot إلى مجلد التطبيقات لإتمام التحديث.");
             }
             return;
         }

@@ -1424,13 +1424,24 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
     }
 
     void OnUpdateInstallDoneOnMain(bool ok, const std::string& messageUtf8) {
-        updateBusy = false;
         if (ok) {
+            const bool isCancel = (messageUtf8.rfind("تحديث متاح:", 0) == 0);
+            const bool isDmgOpened =
+                (messageUtf8.find("حُفظ ملف التحديث وفُتح") != std::string::npos) ||
+                (messageUtf8.find("فُتح ملف التحديث") != std::string::npos);
+            const bool isOtherUpdateBusy =
+                (messageUtf8.find("عملية تحديث أخرى قيد التنفيذ") != std::string::npos);
+            const bool isWillRelaunch = !isCancel && !isDmgOpened && !isOtherUpdateBusy;
+
+            // Keep updateActionButton disabled during the 0.2s pre-terminate relaunch window;
+            // re-enable cleanly on Cancel, DMG fallback, or another in-flight update.
+            updateBusy = isWillRelaunch;
             updateStatusUtf8 = !messageUtf8.empty()
                 ? messageUtf8
                 : std::string("التحديث جاهز؛ يُعاد تشغيل التطبيق...");
-            updateStatusTone = StatusTone::Success;
+            updateStatusTone = isOtherUpdateBusy ? StatusTone::Neutral : StatusTone::Success;
         } else {
+            updateBusy = false;
             updateStatusUtf8 = !messageUtf8.empty()
                 ? messageUtf8
                 : std::string("تعذّر تثبيت التحديث");
@@ -1571,8 +1582,8 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
                 return;
             }
             updateBusy = true;
-            updateStatusUtf8 = "جاري التنزيل والتحقق... " + WrapLtrIsolate("0%");
-            updateStatusTone = StatusTone::Success;
+            updateStatusUtf8 = "بانتظار التأكيد...";
+            updateStatusTone = StatusTone::Neutral;
             RefreshUpdateUi();
 
             const UpdateReleaseInfo releaseCopy = *availableUpdate;

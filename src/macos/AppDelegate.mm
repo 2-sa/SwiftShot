@@ -45,10 +45,13 @@ std::string WrapLtrIsolate(std::string_view text) {
 }
 
 bool IsDmgFallbackOpenedMessage(std::string_view messageUtf8) noexcept {
-    // Distinguishes successful DMG fallback ("حُفظ ملف التحديث وفُتح...") from real errors
-    // ("تعذّر فتح ملف التحديث.") or save-without-open outcomes.
-    constexpr std::string_view kMarker = "حُفظ ملف التحديث وفُتح";
-    return messageUtf8.find(kMarker) != std::string_view::npos;
+    // Distinguishes successful DMG fallback ("حُفظ ملف التحديث وفُتح..." or
+    // "فُتح ملف التحديث...") from real errors ("تعذّر فتح ملف التحديث.") or
+    // save-without-open outcomes.
+    constexpr std::string_view kSavedAndOpenedMarker = "حُفظ ملف التحديث وفُتح";
+    constexpr std::string_view kOpenedOnlyMarker = "فُتح ملف التحديث";
+    return messageUtf8.find(kSavedAndOpenedMarker) != std::string_view::npos ||
+           messageUtf8.find(kOpenedOnlyMarker) != std::string_view::npos;
 }
 
 NSModalResponse PresentDarkAlert(
@@ -458,18 +461,32 @@ NSImage* LoadStatusBarIcon() {
                 }
                 return;
             }
+            if (s->_updateCheckInFlight) {
+                if (completion) {
+                    completion(swiftshot::UpdateCheckResultMac{
+                        swiftshot::UpdateCheckStatusMac::Error,
+                        std::nullopt,
+                        "عملية التحقق من التحديثات قيد التنفيذ.",
+                    });
+                }
+                return;
+            }
+            s->_updateCheckInFlight = true;
+            [s updateMenuItems];
             __weak SwiftShotAppDelegate* innerWeak = s;
             s->_updater.CheckForUpdateAsync(
                 [innerWeak, completion = std::move(completion)](
                     swiftshot::UpdateCheckResultMac result) mutable {
                     __strong SwiftShotAppDelegate* innerSelf = innerWeak;
-                    if (innerSelf != nil && !innerSelf->_terminating) {
-                        if (result.status == swiftshot::UpdateCheckStatusMac::UpdateAvailable &&
-                            result.release.has_value()) {
-                            innerSelf->_availableUpdate = *result.release;
-                            [innerSelf updateMenuItems];
-                        } else if (result.status == swiftshot::UpdateCheckStatusMac::UpToDate) {
-                            innerSelf->_availableUpdate.reset();
+                    if (innerSelf != nil) {
+                        innerSelf->_updateCheckInFlight = false;
+                        if (!innerSelf->_terminating) {
+                            if (result.status == swiftshot::UpdateCheckStatusMac::UpdateAvailable &&
+                                result.release.has_value()) {
+                                innerSelf->_availableUpdate = *result.release;
+                            } else if (result.status == swiftshot::UpdateCheckStatusMac::UpToDate) {
+                                innerSelf->_availableUpdate.reset();
+                            }
                             [innerSelf updateMenuItems];
                         }
                     }
@@ -513,7 +530,9 @@ NSImage* LoadStatusBarIcon() {
         if (s == nil || s->_terminating) {
             return;
         }
-        s->_settings = updated;
+        swiftshot::AppSettings merged = updated;
+        merged.defaultColorHex = s->_settings.defaultColorHex;
+        s->_settings = merged;
         if (s->_settingsStore) {
             s->_settingsStore->Save(s->_settings);
         }
@@ -555,9 +574,16 @@ NSImage* LoadStatusBarIcon() {
                    fromSettings:(BOOL)fromSettings
                      onProgress:(std::function<void(int)>)onProgress
                          onDone:(std::function<void(bool, std::string)>)onDone {
-    if (_terminating || _updateInstallBusy) {
+    if (_terminating) {
         if (onDone) {
-            onDone(false, "عملية تحديث أخرى قيد التنفيذ.");
+            onDone(false, "أُغلق التطبيق.");
+        }
+        return;
+    }
+    if (_updateInstallBusy) {
+        if (onDone) {
+            // Non-alarming busy notice when another update (e.g. from Menu Bar) is already running.
+            onDone(true, "عملية تحديث أخرى قيد التنفيذ.");
         }
         return;
     }
@@ -615,6 +641,10 @@ NSImage* LoadStatusBarIcon() {
             const dispatch_time_t delay =
                 dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.2 * NSEC_PER_SEC));
             dispatch_after(delay, dispatch_get_main_queue(), ^{
+                __strong SwiftShotAppDelegate* delayedSelf = weakSelf;
+                if (delayedSelf == nil || delayedSelf->_terminating) {
+                    return;
+                }
                 [NSApp terminate:nil];
             });
             return;
@@ -624,8 +654,13 @@ NSImage* LoadStatusBarIcon() {
             const std::string fallbackMsg = !messageUtf8.empty()
                 ? messageUtf8
                 : std::string("تعذّر تثبيت التحديث.");
+            const std::string alertTitle = dmgOpened
+                ? ((messageUtf8.find("حُفظ ملف التحديث وفُتح") != std::string::npos)
+                       ? "حُفظ ملف التحديث"
+                       : "فُتح ملف التحديث")
+                : "تعذّر تثبيت التحديث";
             (void)swiftshot::app_detail::PresentDarkAlert(
-                dmgOpened ? "حُفظ ملف التحديث" : "تعذّر تثبيت التحديث",
+                alertTitle,
                 fallbackMsg,
                 "حسنًا");
         }
@@ -642,16 +677,23 @@ NSImage* LoadStatusBarIcon() {
         return;
     }
 
+    _updateCheckInFlight = true;
+    [self updateMenuItems];
+
     __weak SwiftShotAppDelegate* weakSelf = self;
     _updater.CheckForUpdateAsync([weakSelf](swiftshot::UpdateCheckResultMac result) {
         __strong SwiftShotAppDelegate* s = weakSelf;
-        if (s == nil || s->_terminating || !s->_settings.autoUpdateOnStartup ||
-            s->_updateInstallBusy) {
+        if (s == nil) {
             return;
         }
-
-        if (result.status != swiftshot::UpdateCheckStatusMac::UpdateAvailable ||
+        s->_updateCheckInFlight = false;
+        if (s->_terminating) {
+            return;
+        }
+        if (!s->_settings.autoUpdateOnStartup || s->_updateInstallBusy ||
+            result.status != swiftshot::UpdateCheckStatusMac::UpdateAvailable ||
             !result.release.has_value()) {
+            [s updateMenuItems];
             return;
         }
 
