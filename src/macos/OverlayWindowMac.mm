@@ -841,6 +841,9 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
 
     NSTextField* textField = nil;
     size_t textFieldDisplayIndex = 0u;
+    CGFloat textFieldAnchorX = 0.0;
+    CGFloat textFieldClipL = 0.0;
+    CGFloat textFieldClipR = 0.0;
 
     bool modalDialogOpen = false;
     bool closing = false;
@@ -1363,8 +1366,35 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
 
         tf.baseWritingDirection = dir;
         tf.alignment = align;
+
+        // Match ImageExportMac::DrawAnnotationCG horizontal bounds exactly for both RTL and LTR.
+        NSRect frame = tf.frame;
+        CGFloat nextX = frame.origin.x;
+        CGFloat nextW = frame.size.width;
+        if (isRtl) {
+            const CGFloat minR = textFieldClipL + 40.0;
+            const CGFloat maxR = std::max(minR, textFieldClipR);
+            const CGFloat rtlRight = std::clamp(textFieldAnchorX, minR, maxR);
+            nextX = textFieldClipL;
+            nextW = std::max<CGFloat>(40.0, rtlRight - textFieldClipL);
+        } else {
+            nextX = std::clamp(
+                textFieldAnchorX,
+                textFieldClipL,
+                std::max(textFieldClipL, textFieldClipR - 40.0));
+            nextW = std::max<CGFloat>(40.0, textFieldClipR - nextX);
+        }
+        if (std::fabs(frame.origin.x - nextX) > 0.5 || std::fabs(frame.size.width - nextW) > 0.5) {
+            frame.origin.x = nextX;
+            frame.size.width = nextW;
+            tf.frame = frame;
+        }
+
         if ([tf.currentEditor isKindOfClass:[NSTextView class]]) {
             NSTextView* editor = static_cast<NSTextView*>(tf.currentEditor);
+            if (editor.textContainer != nil) {
+                editor.textContainer.containerSize = NSMakeSize(nextW, CGFLOAT_MAX);
+            }
             editor.baseWritingDirection = dir;
             if (editor.string != nil && editor.string.length > 0u) {
                 [editor setBaseWritingDirection:dir range:NSMakeRange(0u, editor.string.length)];
@@ -1431,12 +1461,12 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         const CGFloat minX = static_cast<CGFloat>(clip.x);
         const CGFloat minY = static_cast<CGFloat>(clip.y);
         const CGFloat clipR = static_cast<CGFloat>(clip.right());
-        const CGFloat minFieldW = std::min<CGFloat>(48.0, std::max<CGFloat>(40.0, static_cast<CGFloat>(clip.width)));
-        const CGFloat maxX = std::max(minX, clipR - minFieldW);
+        const CGFloat anchorX = std::clamp(pt.x, minX, std::max(minX, clipR));
+        const CGFloat x = std::clamp(anchorX, minX, std::max(minX, clipR - 40.0));
         const CGFloat maxY = std::max(minY, static_cast<CGFloat>(clip.bottom()) - fieldH);
-        const CGFloat x = std::clamp(pt.x, minX, maxX);
         const CGFloat y = std::clamp(pt.y, minY, maxY);
-        // Match DrawAnnotationCG's clip-bounded LTR wrap width (clipR - x) to avoid reflow on commit.
+        // Initial LTR frame matches DrawAnnotationCG's [x, clipR]; ApplyInlineTextStyling swaps to
+        // [clipL, clamp(anchorX, clipL + 40, clipR)] when RTL text is entered.
         const CGFloat fieldW = std::max<CGFloat>(40.0, clipR - x);
 
         NSTextField* tf = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, fieldW, fieldH)];
@@ -1478,6 +1508,9 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         [slots[displayIndex].view addSubview:tf];
         textField = tf;
         textFieldDisplayIndex = displayIndex;
+        textFieldAnchorX = anchorX;
+        textFieldClipL = minX;
+        textFieldClipR = clipR;
 
         if (slots[displayIndex].window != nil) {
             [slots[displayIndex].window makeKeyAndOrderFront:nil];
