@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -57,24 +58,24 @@ constexpr const char* kSwapScript =
     "old=\"$5\"\n"
     "i=0\n"
     "while [ \"$i\" -lt 150 ] && kill -0 \"$pid\" 2>/dev/null; do\n"
-    "    sleep 0.1\n"
+    "    /bin/sleep 0.1\n"
     "    i=$((i + 1))\n"
     "done\n"
     "if [ ! -d \"$staged\" ]; then\n"
-    "    rm -rf -- \"$tmpdir\"\n"
+    "    /bin/rm -rf -- \"$tmpdir\"\n"
     "    exit 1\n"
     "fi\n"
     "if [ -e \"$old\" ] || [ -L \"$old\" ]; then\n"
-    "    rm -rf -- \"$old\" || { rm -rf -- \"$staged\" \"$tmpdir\"; exit 1; }\n"
+    "    /bin/rm -rf -- \"$old\" || { /bin/rm -rf -- \"$staged\" \"$tmpdir\"; exit 1; }\n"
     "fi\n"
-    "mv -- \"$target\" \"$old\" && mv -- \"$staged\" \"$target\" || {\n"
+    "/bin/mv -- \"$target\" \"$old\" && /bin/mv -- \"$staged\" \"$target\" || {\n"
     "    if [ -d \"$old\" ] && [ ! -d \"$target\" ]; then\n"
-    "        mv -- \"$old\" \"$target\"\n"
+    "        /bin/mv -- \"$old\" \"$target\"\n"
     "    fi\n"
-    "    rm -rf -- \"$staged\" \"$tmpdir\"\n"
+    "    /bin/rm -rf -- \"$staged\" \"$tmpdir\"\n"
     "    exit 1\n"
     "}\n"
-    "rm -rf -- \"$old\" \"$tmpdir\"\n"
+    "/bin/rm -rf -- \"$old\" \"$tmpdir\"\n"
     "/usr/bin/open -a \"$target\"\n";
 
 struct SessionOutcome {
@@ -387,27 +388,28 @@ struct MountGuard {
     bool mounted = false;
 
     ~MountGuard() {
-        Detach();
+        (void)Detach();
     }
 
-    void Detach() {
+    bool Detach() {
         if (!mounted || mountDir.empty()) {
-            return;
+            return true;
         }
         int rc = -1;
         if (RunProcessSync("/usr/bin/hdiutil", {"detach", mountDir.string()}, rc) && rc == 0) {
             mounted = false;
-            return;
+            return true;
         }
         for (int attempt = 0; attempt < 3; ++attempt) {
             ::usleep(200000);
             if (RunProcessSync("/usr/bin/hdiutil", {"detach", "-force", mountDir.string()}, rc)
                 && rc == 0) {
                 mounted = false;
-                return;
+                return true;
             }
         }
         mounted = false;
+        return false;
     }
 };
 
@@ -1080,14 +1082,29 @@ void VerifyAndInstallOnBackground(
             return;
         }
 
+        constexpr char kHexDigits[] = "0123456789abcdef";
+        const uint32_t nonce = ::arc4random();
+        std::string randHex(8, '0');
+        for (size_t i = 0; i < 8; ++i) {
+            randHex[7 - i] = kHexDigits[(nonce >> (i * 4)) & 0x0Fu];
+        }
         const pid_t selfPid = ::getpid();
-        const std::string pidSuffix = std::to_string(static_cast<long long>(selfPid));
+        const std::string uniqueSuffix =
+            std::to_string(static_cast<long long>(selfPid)) + "." + randHex;
         const std::filesystem::path parentDir = targetApp.parent_path();
-        const std::filesystem::path stagedApp = parentDir / (".SwiftShot.app.new." + pidSuffix);
-        const std::filesystem::path oldApp = parentDir / (".SwiftShot.app.old." + pidSuffix);
+        const std::filesystem::path stagedApp = parentDir / (".SwiftShot.app.new." + uniqueSuffix);
+        const std::filesystem::path oldApp = parentDir / (".SwiftShot.app.old." + uniqueSuffix);
 
-        std::error_code rmEc;
-        std::filesystem::remove_all(stagedApp, rmEc);
+        struct stat existingSt{};
+        const bool stagedExistsOrErr =
+            (::lstat(stagedApp.c_str(), &existingSt) == 0) || (errno != ENOENT);
+        const bool oldExistsOrErr =
+            (::lstat(oldApp.c_str(), &existingSt) == 0) || (errno != ENOENT);
+        if (stagedExistsOrErr || oldExistsOrErr) {
+            update_detail::ReportDoneOnMain(
+                onDone, false, "تعذّر تجهيز مسار فريد لتثبيت التحديث.");
+            return;
+        }
 
         update_detail::TempDirGuard stagedGuard;
         stagedGuard.path = stagedApp;
@@ -1107,7 +1124,14 @@ void VerifyAndInstallOnBackground(
             return;
         }
 
-        mountGuard.Detach();
+        if (!mountGuard.Detach()) {
+            // Keep tempDir intact while the disk image mountpoint is still busy;
+            // stagedGuard still cleans up stagedApp on return.
+            tempGuard->ownershipTransferred = true;
+            update_detail::ReportDoneOnMain(
+                onDone, false, "تعذّر فصل حزمة التحديث المؤقتة قبل الاستبدال.");
+            return;
+        }
 
         if (!update_detail::IsRealDirectory(targetApp)) {
             update_detail::ReportDoneOnMain(
