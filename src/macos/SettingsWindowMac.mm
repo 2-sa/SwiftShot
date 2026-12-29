@@ -720,6 +720,7 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
     bool listeningHotkey = false;
     bool modalDialogOpen = false;
     bool updateBusy = false;
+    bool inWindowWillClose = false;
     bool destroying = false;
 
     std::string updateStatusUtf8;
@@ -795,8 +796,10 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
             if (window.attachedSheet != nil) {
                 [window endSheet:window.attachedSheet returnCode:NSModalResponseCancel];
             }
-            [window orderOut:nil];
-            [window close];
+            if (isOpen && !inWindowWillClose) {
+                [window orderOut:nil];
+                [window close];
+            }
             window = nil;
         }
 
@@ -1118,14 +1121,14 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
             ? std::string("الإصدار —")
             : ("الإصدار " + WrapLtrIsolate(currentVersionLabelUtf8));
         versionLabel = MakeRtlLabel(
-            NSMakeRect(166.0, 12.0, 248.0, 20.0),
+            NSMakeRect(184.0, 12.0, 230.0, 20.0),
             NsStringFromUtf8(versionText),
             [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
             ColorFromHex(kColorTextPrimary));
         [updateCard addSubview:versionLabel];
 
         updateStatusLabel = MakeRtlLabel(
-            NSMakeRect(166.0, 36.0, 248.0, 36.0),
+            NSMakeRect(184.0, 36.0, 230.0, 36.0),
             @"",
             [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
             ColorFromHex(kColorTextSecondary),
@@ -1133,7 +1136,7 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
         [updateCard addSubview:updateStatusLabel];
 
         updateActionButton =
-            [[SwiftShotSettingsFlatButton alloc] initWithFrame:NSMakeRect(12.0, 24.0, 144.0, 34.0)];
+            [[SwiftShotSettingsFlatButton alloc] initWithFrame:NSMakeRect(12.0, 24.0, 162.0, 34.0)];
         updateActionButton.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
         updateActionButton.target = controller;
         updateActionButton.action = @selector(onUpdateActionClicked:);
@@ -1508,13 +1511,15 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
         modalDialogOpen = true;
         auto aliveRef = alive;
         Impl* rawSelf = this;
+        __weak NSOpenPanel* weakPanel = panel;
         [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
             if (!aliveRef->load(std::memory_order_acquire)) {
                 return;
             }
             rawSelf->modalDialogOpen = false;
-            if (response == NSModalResponseOK && panel.URL != nil && panel.URL.path != nil) {
-                const std::string chosenUtf8 = Utf8FromNsString(panel.URL.path);
+            NSOpenPanel* strongPanel = weakPanel;
+            if (response == NSModalResponseOK && strongPanel != nil && strongPanel.URL != nil && strongPanel.URL.path != nil) {
+                const std::string chosenUtf8 = Utf8FromNsString(strongPanel.URL.path);
                 if (!chosenUtf8.empty()) {
                     rawSelf->settings.saveDirectory = Utf8ToWide(chosenUtf8);
                     if (rawSelf->saveDirField != nil) {
@@ -1683,7 +1688,12 @@ struct SettingsWindowMac::Impl final : public SettingsWindowEventSink {
         }
         auto closedCb = onClosed;
         if (closedCb) {
-            closedCb(); // May destroy SettingsWindowMac immediately; do not touch `this` afterward.
+            auto aliveRef = alive;
+            inWindowWillClose = true;
+            closedCb(); // May destroy SettingsWindowMac immediately; check aliveRef before touching `this`.
+            if (aliveRef->load(std::memory_order_acquire)) {
+                inWindowWillClose = false;
+            }
         }
     }
 };
