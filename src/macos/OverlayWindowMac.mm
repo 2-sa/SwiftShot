@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <cwctype>
+#include <time.h>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -1152,6 +1153,9 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
     }
 
     bool Show() {
+        if (isOpen) {
+            return true;
+        }
         if (slots.empty()) {
             return false;
         }
@@ -1293,9 +1297,33 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         CloseSafely();
     }
 
+    void SetAllOverlayWindowLevels(NSWindowLevel level) {
+        for (auto& slot : slots) {
+            if (slot.window != nil) {
+                slot.window.level = level;
+            }
+        }
+    }
+
+    void RestoreOverlayWindowsAboveApps() {
+        if (!isOpen || closing) {
+            return;
+        }
+        SetAllOverlayWindowLevels(NSScreenSaverWindowLevel);
+        for (size_t i = 0u; i < slots.size(); ++i) {
+            if (i != activeDisplayIndex && slots[i].window != nil) {
+                [slots[i].window orderFrontRegardless];
+            }
+        }
+        if (activeDisplayIndex < slots.size() && slots[activeDisplayIndex].window != nil) {
+            [slots[activeDisplayIndex].window makeKeyAndOrderFront:nil];
+        }
+    }
+
     void ShowDarkAlert(std::string_view titleUtf8, std::string_view bodyUtf8) {
         auto aliveGuard = alive;
         modalDialogOpen = true;
+        SetAllOverlayWindowLevels(NSNormalWindowLevel);
         @autoreleasepool {
             NSAlert* alert = [[NSAlert alloc] init];
             alert.alertStyle = NSAlertStyleWarning;
@@ -1306,7 +1334,7 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             if (darkAppearance != nil) {
                 alert.window.appearance = darkAppearance;
             }
-            alert.window.level = NSScreenSaverWindowLevel + 1;
+            alert.window.level = NSModalPanelWindowLevel;
             if (alert.window.contentView != nil) {
                 alert.window.contentView.userInterfaceLayoutDirection =
                     NSUserInterfaceLayoutDirectionRightToLeft;
@@ -1319,9 +1347,7 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             return;
         }
         modalDialogOpen = false;
-        if (activeDisplayIndex < slots.size() && slots[activeDisplayIndex].window != nil) {
-            [slots[activeDisplayIndex].window makeKeyAndOrderFront:nil];
-        }
+        RestoreOverlayWindowsAboveApps();
     }
 
     void ApplyInlineTextStyling(NSTextField* tf) {
@@ -1340,6 +1366,9 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         if ([tf.currentEditor isKindOfClass:[NSTextView class]]) {
             NSTextView* editor = static_cast<NSTextView*>(tf.currentEditor);
             editor.baseWritingDirection = dir;
+            if (editor.string != nil && editor.string.length > 0u) {
+                [editor setBaseWritingDirection:dir range:NSMakeRange(0u, editor.string.length)];
+            }
             editor.alignment = align;
         }
     }
@@ -1349,14 +1378,28 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             return;
         }
         const IntRect clip = ActiveClipBoundsForDisplay(textFieldDisplayIndex);
-        if (clip.empty() || tf.cell == nil) {
+        if (clip.empty()) {
             return;
         }
         NSRect frame = tf.frame;
-        const NSSize fitSize = [tf.cell cellSizeForBounds:NSMakeRect(0.0, 0.0, frame.size.width, 10000.0)];
+        CGFloat measuredH = 0.0;
+        NSText* rawEditor = tf.currentEditor;
+        if ([rawEditor isKindOfClass:[NSTextView class]]) {
+            NSTextView* editor = static_cast<NSTextView*>(rawEditor);
+            if (editor.layoutManager != nil && editor.textContainer != nil) {
+                [editor.layoutManager ensureLayoutForTextContainer:editor.textContainer];
+                const NSRect used = [editor.layoutManager usedRectForTextContainer:editor.textContainer];
+                const NSSize inset = editor.textContainerInset;
+                measuredH = std::ceil(used.size.height + inset.height * 2.0);
+            }
+        }
+        if (measuredH <= 0.0 && tf.cell != nil) {
+            const NSSize fitSize = [tf.cell cellSizeForBounds:NSMakeRect(0.0, 0.0, frame.size.width, 10000.0)];
+            measuredH = std::ceil(fitSize.height);
+        }
         const CGFloat minH = std::max<CGFloat>(28.0, std::ceil(static_cast<CGFloat>(textFontSize) * 1.65));
         const CGFloat maxH = std::max<CGFloat>(minH, static_cast<CGFloat>(clip.bottom()) - frame.origin.y);
-        frame.size.height = std::clamp(std::ceil(fitSize.height) + 8.0, minH, maxH);
+        frame.size.height = std::clamp(measuredH + 8.0, minH, maxH);
         tf.frame = frame;
     }
 
@@ -1384,14 +1427,17 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             return;
         }
 
-        const CGFloat fieldW = std::min<CGFloat>(220.0, std::max<CGFloat>(48.0, static_cast<CGFloat>(clip.width)));
         const CGFloat fieldH = std::max<CGFloat>(28.0, std::ceil(static_cast<CGFloat>(textFontSize) * 1.65));
         const CGFloat minX = static_cast<CGFloat>(clip.x);
         const CGFloat minY = static_cast<CGFloat>(clip.y);
-        const CGFloat maxX = std::max(minX, static_cast<CGFloat>(clip.right()) - fieldW);
+        const CGFloat clipR = static_cast<CGFloat>(clip.right());
+        const CGFloat minFieldW = std::min<CGFloat>(48.0, std::max<CGFloat>(40.0, static_cast<CGFloat>(clip.width)));
+        const CGFloat maxX = std::max(minX, clipR - minFieldW);
         const CGFloat maxY = std::max(minY, static_cast<CGFloat>(clip.bottom()) - fieldH);
         const CGFloat x = std::clamp(pt.x, minX, maxX);
         const CGFloat y = std::clamp(pt.y, minY, maxY);
+        // Match DrawAnnotationCG's clip-bounded LTR wrap width (clipR - x) to avoid reflow on commit.
+        const CGFloat fieldW = std::max<CGFloat>(40.0, clipR - x);
 
         NSTextField* tf = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, fieldW, fieldH)];
         tf.bordered = NO;
@@ -1407,8 +1453,9 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             tf.cell.wraps = YES;
             tf.cell.scrollable = NO;
         }
+        // Match CoreText kCTFontUIFontSystem (regular weight) used in ImageExportMac::DrawAnnotationCG.
         tf.font = [NSFont systemFontOfSize:static_cast<CGFloat>(textFontSize)
-                                    weight:NSFontWeightSemibold];
+                                    weight:NSFontWeightRegular];
         tf.textColor = [NSColor colorWithSRGBRed:static_cast<CGFloat>(activeColor.r) / 255.0
                                            green:static_cast<CGFloat>(activeColor.g) / 255.0
                                             blue:static_cast<CGFloat>(activeColor.b) / 255.0
@@ -1723,6 +1770,8 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         bool attemptedWrite = false;
         auto aliveGuard = alive;
         modalDialogOpen = true;
+        // Lower overlays before running the out-of-process XPC save panel so macOS never hides it behind them.
+        SetAllOverlayWindowLevels(NSNormalWindowLevel);
 
         @autoreleasepool {
             NSSavePanel* panel = [NSSavePanel savePanel];
@@ -1730,7 +1779,7 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             if (darkAppearance != nil) {
                 panel.appearance = darkAppearance;
             }
-            panel.level = NSScreenSaverWindowLevel + 1;
+            panel.level = NSModalPanelWindowLevel;
             panel.canCreateDirectories = YES;
             panel.extensionHidden = NO;
             panel.allowsOtherFileTypes = NO;
@@ -1770,7 +1819,16 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
                     } else if (ext == ".png") {
                         fmt = ImageFormat::Png;
                     }
-                    saved = ImageExportMac::SaveImageAtomic(img.ref, savePath, fmt);
+                    if (allDisplaysMode && fmt != settings.defaultFormat) {
+                        // Recompose so misaligned display gaps match the chosen format (transparent PNG vs black JPG).
+                        const bool nextOpaqueBg = (fmt == ImageFormat::Jpg);
+                        ScopedCGImage recomposed(ComposeCurrentSelection(nextOpaqueBg));
+                        saved = recomposed
+                            ? ImageExportMac::SaveImageAtomic(recomposed.ref, savePath, fmt)
+                            : false;
+                    } else {
+                        saved = ImageExportMac::SaveImageAtomic(img.ref, savePath, fmt);
+                    }
                 } else {
                     attemptedWrite = true;
                     saved = false;
@@ -1791,9 +1849,7 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             return;
         }
 
-        if (activeDisplayIndex < slots.size() && slots[activeDisplayIndex].window != nil) {
-            [slots[activeDisplayIndex].window makeKeyAndOrderFront:nil];
-        }
+        RestoreOverlayWindowsAboveApps();
         InvalidateAllDisplays();
     }
 
@@ -2767,7 +2823,7 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
             textFontSize = std::clamp(textFontSize + step, 12.0f, 48.0f);
             if (textField != nil) {
                 textField.font = [NSFont systemFontOfSize:static_cast<CGFloat>(textFontSize)
-                                                   weight:NSFontWeightSemibold];
+                                                   weight:NSFontWeightRegular];
                 ResizeInlineTextFieldHeight(textField);
             }
         } else if (*activeTool == ToolKind::Highlighter) {
@@ -2789,12 +2845,18 @@ struct OverlaySessionMac::Impl final : public OverlayEventSink {
         const bool shift = (mods & NSEventModifierFlagShift) != 0u;
         const unsigned short keyCode = event.keyCode;
         NSString* chars = [event.charactersIgnoringModifiers lowercaseString];
+        const bool hasAsciiChar =
+            (chars != nil && chars.length == 1u &&
+             [chars characterAtIndex:0u] >= 0x20u &&
+             [chars characterAtIndex:0u] <= 0x7Eu);
 
-        auto matchesKey = [keyCode, chars](unsigned short expectedCode, NSString* expectedChar) -> bool {
-            if (keyCode == expectedCode) {
-                return true;
+        // Prefer charactersIgnoringModifiers on ASCII Latin layouts (AZERTY/Dvorak/QWERTY);
+        // fall back to physical ANSI keyCode only when chars is empty or non-ASCII (e.g. Arabic).
+        auto matchesKey = [keyCode, chars, hasAsciiChar](unsigned short expectedCode, NSString* expectedChar) -> bool {
+            if (hasAsciiChar) {
+                return [chars isEqualToString:expectedChar];
             }
-            return (chars != nil && [chars isEqualToString:expectedChar]);
+            return keyCode == expectedCode;
         };
 
         // While inline text is open, keep text-editing shortcuts routed to the field editor.
