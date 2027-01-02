@@ -6,6 +6,7 @@
 
 using swiftshot::IntRect;
 using swiftshot::PixelBuffer;
+using swiftshot::PixelBufferView;
 using swiftshot::PixelateFilter;
 using swiftshot::ScreenCoordinateMapper;
 
@@ -99,4 +100,103 @@ SWIFTSHOT_TEST(PixelateFilter_AveragesRegionAndPreservesOutside) {
     ASSERT_EQ(outside[0], static_cast<uint8_t>(11));
     ASSERT_EQ(outside[1], static_cast<uint8_t>(22));
     ASSERT_EQ(outside[2], static_cast<uint8_t>(33));
+}
+
+SWIFTSHOT_TEST(PixelBuffer_SubView_NormalClippedNegativeAndOutOfBounds) {
+    PixelBuffer emptyBuf;
+    ASSERT_TRUE(emptyBuf.View().empty());
+    ASSERT_TRUE(emptyBuf.SubView(IntRect{0, 0, 2, 2}).empty());
+
+    PixelBuffer src = PixelBuffer::Create(6, 5);
+    for (int y = 0; y < 5; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            uint8_t* px = src.pixels.data() + static_cast<size_t>(y) * src.stride + static_cast<size_t>(x) * 4;
+            px[0] = static_cast<uint8_t>(x);
+            px[1] = static_cast<uint8_t>(y);
+            px[2] = static_cast<uint8_t>(x + y);
+            px[3] = 0xFF;
+        }
+    }
+
+    // Normal interior sub-view: zero-copy pointer and parent stride.
+    const PixelBufferView normal = src.SubView(IntRect{2, 1, 3, 2});
+    ASSERT_TRUE(!normal.empty());
+    ASSERT_EQ(normal.width, 3);
+    ASSERT_EQ(normal.height, 2);
+    ASSERT_EQ(normal.stride, src.stride);
+    ASSERT_EQ(normal.data, src.pixels.data() + static_cast<size_t>(1) * src.stride + static_cast<size_t>(2) * 4);
+    // Verify top-left (2,1) and bottom-right (4,2) pixels match.
+    ASSERT_EQ(normal.data[0], static_cast<uint8_t>(2));
+    ASSERT_EQ(normal.data[1], static_cast<uint8_t>(1));
+    const uint8_t* br = normal.data + static_cast<size_t>(1) * normal.stride + static_cast<size_t>(2) * 4;
+    ASSERT_EQ(br[0], static_cast<uint8_t>(4));
+    ASSERT_EQ(br[1], static_cast<uint8_t>(2));
+
+    // Negative coordinates clipped to top-left origin.
+    const PixelBufferView neg = src.SubView(IntRect{-3, -2, 5, 4});
+    ASSERT_TRUE(!neg.empty());
+    ASSERT_EQ(neg.width, 2);
+    ASSERT_EQ(neg.height, 2);
+    ASSERT_EQ(neg.stride, src.stride);
+    ASSERT_EQ(neg.data, src.pixels.data());
+
+    // Bottom-right overflow clipped to bounds.
+    const PixelBufferView clipped = src.SubView(IntRect{4, 3, 10, 10});
+    ASSERT_TRUE(!clipped.empty());
+    ASSERT_EQ(clipped.width, 2);
+    ASSERT_EQ(clipped.height, 2);
+    ASSERT_EQ(clipped.data[0], static_cast<uint8_t>(4));
+    ASSERT_EQ(clipped.data[1], static_cast<uint8_t>(3));
+
+    // Completely out of bounds returns empty view.
+    ASSERT_TRUE(src.SubView(IntRect{6, 0, 2, 2}).empty());
+    ASSERT_TRUE(src.SubView(IntRect{-10, -10, 5, 5}).empty());
+    ASSERT_TRUE(src.SubView(IntRect{1, 1, 0, 2}).empty());
+}
+
+SWIFTSHOT_TEST(PixelBuffer_OddWidth4097x2161_SubViewAndCropSafety) {
+    constexpr int kW = 4097;
+    constexpr int kH = 2161;
+    PixelBuffer src = PixelBuffer::Create(kW, kH);
+    ASSERT_TRUE(!src.empty());
+    ASSERT_EQ(src.stride, kW * 4);
+
+    // Stamp sentinel pixels at origin, interior, and bottom-right odd corner.
+    auto stamp = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r) {
+        uint8_t* px = src.pixels.data() + static_cast<size_t>(y) * src.stride + static_cast<size_t>(x) * 4;
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+        px[3] = 0xFF;
+    };
+    stamp(0, 0, 11, 22, 33);
+    stamp(1, 1, 44, 55, 66);
+    stamp(kW - 1, kH - 1, 77, 88, 99);
+
+    // Full-width contiguous Crop fast path.
+    PixelBuffer fullWidthCrop = src.Crop(IntRect{0, 1, kW, kH - 1});
+    ASSERT_EQ(fullWidthCrop.width, kW);
+    ASSERT_EQ(fullWidthCrop.height, kH - 1);
+    const uint8_t* fwLast = fullWidthCrop.pixels.data()
+        + static_cast<size_t>(kH - 2) * fullWidthCrop.stride
+        + static_cast<size_t>(kW - 1) * 4;
+    ASSERT_EQ(fwLast[0], static_cast<uint8_t>(77));
+    ASSERT_EQ(fwLast[1], static_cast<uint8_t>(88));
+    ASSERT_EQ(fwLast[2], static_cast<uint8_t>(99));
+
+    // Odd-origin, odd-dimension SubView reaching the exact bottom-right corner.
+    const PixelBufferView sub = src.SubView(IntRect{1, 1, kW - 1, kH - 1});
+    ASSERT_TRUE(!sub.empty());
+    ASSERT_EQ(sub.width, kW - 1);
+    ASSERT_EQ(sub.height, kH - 1);
+    ASSERT_EQ(sub.stride, src.stride);
+    ASSERT_EQ(sub.data[0], static_cast<uint8_t>(44));
+    ASSERT_EQ(sub.data[1], static_cast<uint8_t>(55));
+    ASSERT_EQ(sub.data[2], static_cast<uint8_t>(66));
+    const uint8_t* subLast = sub.data
+        + static_cast<size_t>(sub.height - 1) * sub.stride
+        + static_cast<size_t>(sub.width - 1) * 4;
+    ASSERT_EQ(subLast[0], static_cast<uint8_t>(77));
+    ASSERT_EQ(subLast[1], static_cast<uint8_t>(88));
+    ASSERT_EQ(subLast[2], static_cast<uint8_t>(99));
 }

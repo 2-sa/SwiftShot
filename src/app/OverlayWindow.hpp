@@ -81,6 +81,7 @@ private:
     void ExecuteUndo();
     void ExecuteRedo();
     void SelectFullScreen(bool toggleAllMonitors);
+    bool HasVectorOrTextAnnotations() const noexcept;
     PixelBuffer ComposeSelection();
     void RebuildCaptureBitmap();
     void ReleaseHeavyResources();

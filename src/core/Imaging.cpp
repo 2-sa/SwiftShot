@@ -26,6 +26,32 @@ PixelBuffer PixelBuffer::Create(int w, int h) {
     return out;
 }
 
+PixelBufferView PixelBuffer::View() const noexcept {
+    if (empty()) {
+        return PixelBufferView{};
+    }
+    return PixelBufferView{pixels.data(), width, height, stride};
+}
+
+PixelBufferView PixelBuffer::SubView(const IntRect& rect) const noexcept {
+    if (empty()) {
+        return PixelBufferView{};
+    }
+    const IntRect bounds{0, 0, width, height};
+    const IntRect clipped = rect.Intersect(bounds);
+    if (clipped.empty()) {
+        return PixelBufferView{};
+    }
+    PixelBufferView view;
+    view.data = pixels.data()
+        + static_cast<size_t>(clipped.y) * static_cast<size_t>(stride)
+        + static_cast<size_t>(clipped.x) * 4;
+    view.width = clipped.width;
+    view.height = clipped.height;
+    view.stride = stride;
+    return view;
+}
+
 PixelBuffer PixelBuffer::Crop(const IntRect& rect) const {
     if (empty()) {
         return PixelBuffer{};
@@ -41,6 +67,12 @@ PixelBuffer PixelBuffer::Crop(const IntRect& rect) const {
         return out;
     }
     const size_t rowBytes = static_cast<size_t>(clipped.width) * 4;
+    if (clipped.x == 0 && clipped.width == width && out.stride == stride) {
+        const uint8_t* src = pixels.data()
+            + static_cast<size_t>(clipped.y) * static_cast<size_t>(stride);
+        std::memcpy(out.pixels.data(), src, rowBytes * static_cast<size_t>(clipped.height));
+        return out;
+    }
     for (int row = 0; row < clipped.height; ++row) {
         const uint8_t* src = pixels.data()
             + static_cast<size_t>(clipped.y + row) * static_cast<size_t>(stride)
