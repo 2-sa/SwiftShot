@@ -34,6 +34,7 @@ constexpr UINT kMsgSyncAvailableUpdate = WM_APP + 23;
 constexpr UINT kMsgSilentInstallReady = WM_APP + 24;
 constexpr UINT_PTR kTimerRetryTray = 2;
 constexpr UINT_PTR kTimerDeferredCapture = 3;
+constexpr UINT_PTR kTimerStartupUpdate = 4;
 constexpr std::array<UINT, 5> kTrayRetryDelaysMs = {1000, 2000, 4000, 8000, 15000};
 UINT g_msgTaskbarCreated = 0;
 
@@ -45,20 +46,9 @@ struct PendingSilentUpdate {
 struct SharedWorkerState {
     std::mutex mtx;
     HWND hwnd = nullptr;
-    HANDLE exitEvent = nullptr;
     bool exiting = false;
     std::atomic<bool> updateBusy{false};
     UpdateService updater;
-
-    SharedWorkerState() {
-        exitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    }
-    ~SharedWorkerState() {
-        if (exitEvent) {
-            CloseHandle(exitEvent);
-            exitEvent = nullptr;
-        }
-    }
 };
 
 struct AppState {
@@ -74,6 +64,7 @@ struct AppState {
     std::optional<UpdateReleaseInfo> availableUpdate;
     std::optional<PendingSilentUpdate> pendingSilentUpdate;
     bool deferredCaptureFullScreen = false;
+    bool startupUpdateRetried = false;
     size_t trayRetryAttempt = 0;
 };
 
@@ -160,6 +151,29 @@ void PostToMain(const std::shared_ptr<SharedWorkerState>& shared, UINT msg, WPAR
 
 void DeleteCheckResult(LPARAM lp) {
     delete reinterpret_cast<UpdateCheckResult*>(lp);
+}
+
+struct StartupUpdateWork {
+    std::shared_ptr<SharedWorkerState> shared;
+};
+
+VOID CALLBACK StartupUpdateThreadpoolCallback(PTP_CALLBACK_INSTANCE, PVOID context) {
+    std::unique_ptr<StartupUpdateWork> owned(static_cast<StartupUpdateWork*>(context));
+    {
+        std::lock_guard<std::mutex> lock(owned->shared->mtx);
+        if (owned->shared->exiting) {
+            return;
+        }
+    }
+    auto* res = new UpdateCheckResult(owned->shared->updater.CheckForUpdate());
+    PostToMain(owned->shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
+}
+
+void DispatchStartupUpdateCheck(const std::shared_ptr<SharedWorkerState>& shared) {
+    auto* work = new StartupUpdateWork{shared};
+    if (!TrySubmitThreadpoolCallback(StartupUpdateThreadpoolCallback, work, nullptr)) {
+        delete work;
+    }
 }
 
 void DeleteWString(LPARAM lp) {
@@ -372,6 +386,13 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 }
                 return 0;
             }
+            if (wParam == kTimerStartupUpdate) {
+                KillTimer(hwnd, kTimerStartupUpdate);
+                if (g_app && g_app->settings.autoUpdateOnStartup) {
+                    DispatchStartupUpdateCheck(g_app->shared);
+                }
+                return 0;
+            }
             break;
         case WM_QUERYENDSESSION:
             return TRUE;
@@ -432,7 +453,12 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case kMsgSilentUpdateDone: {
             auto* res = reinterpret_cast<UpdateCheckResult*>(lParam);
             if (res && g_app) {
-                if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
+                if (res->status == UpdateCheckStatus::Error
+                    && !g_app->startupUpdateRetried
+                    && g_app->settings.autoUpdateOnStartup) {
+                    g_app->startupUpdateRetried = true;
+                    SetTimer(hwnd, kTimerStartupUpdate, 20000, nullptr);
+                } else if (res->status == UpdateCheckStatus::UpdateAvailable && res->release) {
                     g_app->availableUpdate = *res->release;
                     const std::wstring tag = Utf8ToWide(res->release->tagName);
                     g_app->tray.SetAvailableUpdate(tag);
@@ -585,43 +611,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         state.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     }
 
+    const bool hotkeyRegistered = state.hotkey.Register(
+        state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey);
+
     state.tray.SetTooltip(L"اضغط \"" + SettingsWindow::FormatHotkey(state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey) + L"\" لالتقاط الشاشة");
     state.tray.SetNotificationsEnabled(state.settings.showNotifications);
     if (!state.tray.Create(state.shared->hwnd, state.appIcon)) {
         SetTimer(state.shared->hwnd, kTimerRetryTray, kTrayRetryDelaysMs[0], nullptr);
     }
 
-    if (!state.hotkey.Register(state.shared->hwnd, state.settings.hotkeyModifiers, state.settings.hotkeyVirtualKey)) {
+    if (!hotkeyRegistered) {
         state.tray.ShowNotification(
             L"SwiftShot",
             L"تعذّر تسجيل الاختصار (قد يكون مستخدماً). غيّره من الإعدادات.");
     }
 
-    // Silent background update check 5 seconds after startup ONLY when auto-update on startup is enabled.
+    // One-shot timer for silent startup update check (zero idle startup threads).
     if (state.settings.autoUpdateOnStartup) {
-        std::shared_ptr<SharedWorkerState> shared = state.shared;
-        std::thread([shared]() {
-            if (shared->exitEvent && WaitForSingleObject(shared->exitEvent, 5000) == WAIT_OBJECT_0) {
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lock(shared->mtx);
-                if (shared->exiting) return;
-            }
-            UpdateCheckResult result = shared->updater.CheckForUpdate();
-            if (result.status == UpdateCheckStatus::Error) {
-                if (shared->exitEvent && WaitForSingleObject(shared->exitEvent, 20000) == WAIT_OBJECT_0) {
-                    return;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(shared->mtx);
-                    if (shared->exiting) return;
-                }
-                result = shared->updater.CheckForUpdate();
-            }
-            auto* res = new UpdateCheckResult(std::move(result));
-            PostToMain(shared, kMsgSilentUpdateDone, 0, reinterpret_cast<LPARAM>(res), DeleteCheckResult);
-        }).detach();
+        SetTimer(state.shared->hwnd, kTimerStartupUpdate, 5000, nullptr);
     }
 
     TrimWorkingSet();
@@ -638,9 +645,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         state.shared->exiting = true;
         hiddenHwnd = state.shared->hwnd;
         state.shared->hwnd = nullptr;
-    }
-    if (state.shared->exitEvent) {
-        SetEvent(state.shared->exitEvent);
     }
     state.pendingSilentUpdate.reset();
     g_app = nullptr;

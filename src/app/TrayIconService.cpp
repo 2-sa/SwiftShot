@@ -2,18 +2,13 @@
 
 #include "core/ToolbarPositioner.hpp"
 
-#include <d2d1.h>
 #include <dwmapi.h>
-#include <dwrite.h>
 #include <windowsx.h>
-#include <wrl/client.h>
 
 #include <algorithm>
-#include <array>
+#include <cmath>
 #include <cstring>
 #include <vector>
-
-using Microsoft::WRL::ComPtr;
 
 namespace swiftshot {
 
@@ -26,6 +21,16 @@ constexpr int kRowH = 30;
 constexpr int kSepH = 9;
 // 4 normal rows + separator + exit row = 5*30 + 9 + 12 = 171
 constexpr int kMenuLogicalH = kMenuPad * 2 + kRowH * 5 + kSepH;
+
+constexpr COLORREF kColorBg = RGB(0x1E, 0x1F, 0x22);
+constexpr COLORREF kColorHover = RGB(0x31, 0x33, 0x38);
+constexpr COLORREF kColorBorder = RGB(0x31, 0x33, 0x38);
+constexpr COLORREF kColorExitHover = RGB(0xDA, 0x37, 0x3C);
+constexpr COLORREF kColorText = RGB(0xF2, 0xF3, 0xF5);
+constexpr COLORREF kColorTextDisabled = RGB(0x6D, 0x6F, 0x78);
+constexpr COLORREF kColorTextDanger = RGB(0xF2, 0x3F, 0x43);
+constexpr COLORREF kColorSeparator = RGB(0x3F, 0x41, 0x47);
+constexpr COLORREF kColorUpdateAccent = RGB(0x58, 0x65, 0xF2);
 
 struct MenuItemDef {
     UINT cmd = 0;
@@ -42,57 +47,82 @@ struct TrayMenuState {
     HWND hwnd = nullptr;
     float dpiScale = 1.0f;
     int hoverIndex = -1;
+    bool trackingMouse = false;
     std::vector<MenuItemDef> items;
 
-    ComPtr<ID2D1Factory> d2d;
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<ID2D1HwndRenderTarget> rt;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> textFmt;
-};
+    HFONT font = nullptr;
+    HBRUSH bgBrush = nullptr;
+    HBRUSH hoverBrush = nullptr;
+    HBRUSH dangerHoverBrush = nullptr;
+    HBRUSH sepBrush = nullptr;
+    HPEN borderPen = nullptr;
 
-struct CachedMenuD2D {
-    ComPtr<ID2D1Factory> d2d;
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<IDWriteTextFormat> textFmt;
-};
-
-CachedMenuD2D g_menuCache;
-
-void EnsureMenuD2DCache() {
-    if (!g_menuCache.d2d) {
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_menuCache.d2d.GetAddressOf());
-    }
-    if (!g_menuCache.dwrite) {
-        DWriteCreateFactory(
-            DWRITE_FACTORY_TYPE_SHARED,
-            __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(g_menuCache.dwrite.GetAddressOf()));
-    }
-    if (g_menuCache.dwrite && !g_menuCache.textFmt) {
-        g_menuCache.dwrite->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &g_menuCache.textFmt);
-        if (g_menuCache.textFmt) {
-            g_menuCache.textFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
-            g_menuCache.textFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            g_menuCache.textFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    void DestroyGdiResources() noexcept {
+        if (font) {
+            DeleteObject(font);
+            font = nullptr;
+        }
+        if (bgBrush) {
+            DeleteObject(bgBrush);
+            bgBrush = nullptr;
+        }
+        if (hoverBrush) {
+            DeleteObject(hoverBrush);
+            hoverBrush = nullptr;
+        }
+        if (dangerHoverBrush) {
+            DeleteObject(dangerHoverBrush);
+            dangerHoverBrush = nullptr;
+        }
+        if (sepBrush) {
+            DeleteObject(sepBrush);
+            sepBrush = nullptr;
+        }
+        if (borderPen) {
+            DeleteObject(borderPen);
+            borderPen = nullptr;
         }
     }
-}
 
-void ResetMenuD2DCache() {
-    g_menuCache.textFmt.Reset();
-    g_menuCache.dwrite.Reset();
-    g_menuCache.d2d.Reset();
-}
+    ~TrayMenuState() {
+        DestroyGdiResources();
+    }
+};
 
-D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
-    return D2D1::ColorF(
-        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
-        static_cast<float>(rgb & 0xFF) / 255.0f,
-        a);
+void EnsureMenuGdiResources(TrayMenuState& s) {
+    if (!s.bgBrush) {
+        s.bgBrush = CreateSolidBrush(kColorBg);
+    }
+    if (!s.hoverBrush) {
+        s.hoverBrush = CreateSolidBrush(kColorHover);
+    }
+    if (!s.dangerHoverBrush) {
+        s.dangerHoverBrush = CreateSolidBrush(kColorExitHover);
+    }
+    if (!s.sepBrush) {
+        s.sepBrush = CreateSolidBrush(kColorSeparator);
+    }
+    if (!s.borderPen) {
+        s.borderPen = CreatePen(PS_SOLID, 1, kColorBorder);
+    }
+    if (!s.font) {
+        const int fontPx = std::max(10, static_cast<int>(std::lround(13.0f * s.dpiScale)));
+        s.font = CreateFontW(
+            -fontPx,
+            0,
+            0,
+            0,
+            FW_MEDIUM,
+            FALSE,
+            FALSE,
+            FALSE,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE,
+            L"Segoe UI");
+    }
 }
 
 TaskbarEdge DetectTaskbarEdge(const MONITORINFO& mi) {
@@ -128,80 +158,106 @@ int HitTestMenuRow(const TrayMenuState& s, int logicalY) {
     return -1;
 }
 
-void EnsureMenuRt(TrayMenuState& s) {
-    if (s.rt || !s.hwnd || !s.d2d) return;
+void RenderTrayMenu(HDC targetDc, TrayMenuState& s) {
+    if (!targetDc || !s.hwnd) return;
     RECT rc{};
     GetClientRect(s.hwnd, &rc);
-    const UINT32 pxW = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
-    const UINT32 pxH = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
-    if (SUCCEEDED(s.d2d->CreateHwndRenderTarget(
-            D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f, 96.0f),
-            D2D1::HwndRenderTargetProperties(s.hwnd, D2D1::SizeU(pxW, pxH)),
-            &s.rt))) {
-        s.rt->CreateSolidColorBrush(Hex(0xFFFFFF), &s.brush);
+    const int pxW = rc.right - rc.left;
+    const int pxH = rc.bottom - rc.top;
+    if (pxW <= 0 || pxH <= 0) return;
+
+    EnsureMenuGdiResources(s);
+
+    HDC memDc = CreateCompatibleDC(targetDc);
+    if (!memDc) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = pxW;
+    bmi.bmiHeader.biHeight = -pxH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib) {
+        DeleteDC(memDc);
+        return;
     }
-}
 
-void RenderTrayMenu(TrayMenuState& s) {
-    EnsureMenuRt(s);
-    if (!s.rt || !s.brush) return;
+    HGDIOBJ oldBmp = SelectObject(memDc, dib);
+    HGDIOBJ oldPen = SelectObject(memDc, s.borderPen);
+    HGDIOBJ oldBrush = SelectObject(memDc, GetStockObject(HOLLOW_BRUSH));
+    HGDIOBJ oldFont = s.font ? SelectObject(memDc, s.font) : nullptr;
 
-    s.rt->BeginDraw();
-    s.rt->SetTransform(D2D1::Matrix3x2F::Scale(s.dpiScale, s.dpiScale));
-    s.rt->Clear(Hex(0x1E1F22));
+    auto scale = [&s](int logical) {
+        return static_cast<int>(std::lround(static_cast<float>(logical) * s.dpiScale));
+    };
 
-    // Flat 1px outer border.
-    s.brush->SetColor(Hex(0x313338));
-    s.rt->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, kMenuLogicalW - 0.5f, kMenuLogicalH - 0.5f), 8.0f, 8.0f),
-        s.brush.Get(), 1.0f);
+    FillRect(memDc, &rc, s.bgBrush);
 
-    float y = static_cast<float>(kMenuPad);
+    // Subtle 1px outer border.
+    const int outerCorner = std::max(2, scale(8));
+    RoundRect(memDc, 0, 0, pxW, pxH, outerCorner * 2, outerCorner * 2);
+
+    SetBkMode(memDc, TRANSPARENT);
+    const int padX = scale(kMenuPad);
+    const int rowCorner = std::max(2, scale(6));
+    const int sepThickness = std::max(1, static_cast<int>(std::lround(s.dpiScale)));
+
+    int logicalY = kMenuPad;
     for (size_t i = 0; i < s.items.size(); ++i) {
         const auto& item = s.items[i];
         if (item.isSeparator) {
-            const float midY = y + kSepH * 0.5f;
-            s.brush->SetColor(Hex(0x313338));
-            s.rt->DrawLine(D2D1::Point2F(12.0f, midY), D2D1::Point2F(kMenuLogicalW - 12.0f, midY), s.brush.Get(), 1.0f);
-            y += kSepH;
+            const int midY = scale(logicalY) + std::max(1, scale(kSepH) / 2);
+            RECT sepRc{scale(12), midY, pxW - scale(12), midY + sepThickness};
+            FillRect(memDc, &sepRc, s.sepBrush);
+            logicalY += kSepH;
             continue;
         }
 
-        const D2D1_RECT_F rowRect = D2D1::RectF(
-            static_cast<float>(kMenuPad), y,
-            static_cast<float>(kMenuLogicalW - kMenuPad), y + static_cast<float>(kRowH));
+        const int rowTop = scale(logicalY);
+        const int rowBottom = scale(logicalY + kRowH);
+        const bool hovered = (s.hoverIndex == static_cast<int>(i) && item.enabled);
 
-        if (s.hoverIndex == static_cast<int>(i) && item.enabled) {
-            s.brush->SetColor(item.isDanger ? Hex(0xDA373C, 0.25f) : Hex(0x35373C));
-            s.rt->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 6.0f, 6.0f), s.brush.Get());
+        if (hovered) {
+            SelectObject(memDc, GetStockObject(NULL_PEN));
+            SelectObject(memDc, item.isDanger ? s.dangerHoverBrush : s.hoverBrush);
+            RoundRect(memDc, padX, rowTop, pxW - padX, rowBottom, rowCorner * 2, rowCorner * 2);
         }
 
-        D2D1_COLOR_F fg = Hex(0xF2F3F5);
-        if (!item.enabled) fg = Hex(0x6D6F78);
-        else if (item.isDanger) fg = Hex(0xF23F43);
-        else if (item.isAccent) fg = Hex(0x57F287);
-
-        s.brush->SetColor(fg);
-        if (s.textFmt) {
-            const D2D1_RECT_F textRect = D2D1::RectF(rowRect.left + 10.0f, rowRect.top, rowRect.right - 12.0f, rowRect.bottom);
-            s.rt->DrawTextW(
-                item.label.c_str(),
-                static_cast<UINT32>(item.label.size()),
-                s.textFmt.Get(),
-                textRect,
-                s.brush.Get());
+        COLORREF fg = kColorText;
+        if (!item.enabled) {
+            fg = kColorTextDisabled;
+        } else if (item.isDanger) {
+            fg = hovered ? kColorText : kColorTextDanger;
+        } else if (item.isAccent) {
+            fg = kColorUpdateAccent;
         }
 
-        y += kRowH;
+        SetTextColor(memDc, fg);
+        RECT textRc{padX + scale(10), rowTop, pxW - padX - scale(12), rowBottom};
+        DrawTextW(
+            memDc,
+            item.label.c_str(),
+            static_cast<int>(item.label.size()),
+            &textRc,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING);
+
+        logicalY += kRowH;
     }
 
-    if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-        s.brush.Reset();
-        s.rt.Reset();
+    BitBlt(targetDc, 0, 0, pxW, pxH, memDc, 0, 0, SRCCOPY);
+
+    if (oldFont) {
+        SelectObject(memDc, oldFont);
     }
+    SelectObject(memDc, oldBrush);
+    SelectObject(memDc, oldPen);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDc);
 }
 
 LRESULT CALLBACK TrayMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -222,19 +278,12 @@ LRESULT CALLBACK TrayMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(hwnd, &ps);
-            RenderTrayMenu(*s);
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RenderTrayMenu(hdc, *s);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_ERASEBKGND:
-            if (!s->rt) {
-                HDC hdc = reinterpret_cast<HDC>(wParam);
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                static HBRUSH s_eraseBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
-                FillRect(hdc, &rc, s_eraseBrush);
-            }
             return 1;
         case WM_MOUSEMOVE: {
             const int ly = static_cast<int>(GET_Y_LPARAM(lParam) / s->dpiScale);
@@ -243,14 +292,19 @@ LRESULT CALLBACK TrayMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 s->hoverIndex = hit;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            TRACKMOUSEEVENT tme{};
-            tme.cbSize = sizeof(tme);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            TrackMouseEvent(&tme);
+            if (!s->trackingMouse) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (TrackMouseEvent(&tme)) {
+                    s->trackingMouse = true;
+                }
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
+            s->trackingMouse = false;
             if (s->hoverIndex != -1) {
                 s->hoverIndex = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -282,6 +336,7 @@ LRESULT CALLBACK TrayMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             break;
         case WM_NCDESTROY:
+            s->DestroyGdiResources();
             if (s->menuHwndSlot && *s->menuHwndSlot == hwnd) {
                 *s->menuHwndSlot = nullptr;
             }
@@ -368,7 +423,6 @@ void TrayIconService::Destroy() {
     _added = false;
     _hwnd = nullptr;
     _icon = nullptr;
-    ResetMenuD2DCache();
 }
 
 void TrayIconService::ShowMenu() {
@@ -386,7 +440,7 @@ void TrayIconService::ShowMenu() {
         wc.lpfnWndProc = TrayMenuWndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+        static HBRUSH s_bgBrush = CreateSolidBrush(kColorBg);
         wc.hbrBackground = s_bgBrush;
         wc.lpszClassName = kTrayMenuClass;
         if (!RegisterClassExW(&wc)) {
@@ -398,6 +452,7 @@ void TrayIconService::ShowMenu() {
     auto* state = new TrayMenuState();
     state->ownerHwnd = _hwnd;
     state->menuHwndSlot = &_menuHwnd;
+    state->items.reserve(6);
 
     // Authentic /arabic-ui microcopy (المصدر، إيجاز بدون فراغات زائدة).
     state->items.push_back(MenuItemDef{CmdCapture, L"التقاط", false, true, false, false});
@@ -423,11 +478,6 @@ void TrayIconService::ShowMenu() {
 
     state->items.push_back(MenuItemDef{0, L"", true, false, false, false});
     state->items.push_back(MenuItemDef{CmdExit, L"خروج", false, true, true, false});
-
-    EnsureMenuD2DCache();
-    state->d2d = g_menuCache.d2d;
-    state->dwrite = g_menuCache.dwrite;
-    state->textFmt = g_menuCache.textFmt;
 
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -477,7 +527,6 @@ void TrayIconService::ShowMenu() {
     DwmSetWindowAttribute(popup, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND on Windows 11
     DwmSetWindowAttribute(popup, 33, &cornerPref, sizeof(cornerPref));
-    RenderTrayMenu(*state);
     ShowWindow(popup, SW_SHOW);
     UpdateWindow(popup);
     SetForegroundWindow(popup);
