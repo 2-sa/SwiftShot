@@ -99,6 +99,9 @@ bool ColorRgba::operator==(const ColorRgba& other) const noexcept {
 }
 
 void UndoRedoStack::Push(AnnotationItem item) {
+    if (item.id == 0) {
+        item.id = ++_nextId;
+    }
     _items.push_back(std::move(item));
     _redo.clear();
 }

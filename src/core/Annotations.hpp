@@ -42,6 +42,7 @@ struct PointF {
 };
 
 struct AnnotationItem {
+    uint64_t id = 0;
     ToolKind tool = ToolKind::Pen;
     ColorRgba color{};
     float strokeWidth = 3.0f;
@@ -67,6 +68,7 @@ public:
 private:
     std::vector<AnnotationItem> _items;
     std::vector<AnnotationItem> _redo;
+    uint64_t _nextId = 0;
 };
 
 } // namespace swiftshot

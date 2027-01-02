@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 
 namespace swiftshot {
 
@@ -53,7 +54,16 @@ private:
         const IntRect& clipBounds);
     void DrawToolGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool active);
     void DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool enabled);
-    void EnsureAnnotationTextFormat(float fontSize);
+    bool EnsureAnnotationLayer();
+    bool SyncAnnotationLayer();
+    bool EnsureActiveStrokeLayer();
+    bool SyncActiveStrokeLayer();
+    void ResetActiveStrokeState() noexcept;
+    void ClearAnnotations();
+    void InvalidateAnnotationLayerIfHasText();
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildStrokeGeometry(const std::vector<PointF>& points) const;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> GetOrCreateStrokeGeometry(const AnnotationItem& item);
+    IDWriteTextFormat* GetAnnotationTextFormat(float fontSize);
     void UpdateInlineTextDirection();
     const PixelBuffer& ActiveBuffer() const noexcept { return _workingBuffer.empty() ? _capture : _workingBuffer; }
     bool EnsureWorkingBuffer();
@@ -116,9 +126,18 @@ private:
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> _penGlyphGeom;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> _hlBodyGeom;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> _hlTipGeom;
+    Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> _annotationLayer;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> _annotationLayerBrush;
+    bool _annotationLayerDirty = false;
+    bool _annotationLayerHasContent = false;
+    size_t _cachedAnnotationCount = 0;
+    Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> _activeStrokeLayer;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> _activeStrokeBrush;
+    size_t _activeStrokeDrawnPoints = 0;
+    bool _activeStrokeHasContent = false;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1PathGeometry>> _strokeGeometries;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> _badgeFormat;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> _annotationTextFormat;
-    float _annotationTextFormatSize = 0.0f;
+    std::unordered_map<int, Microsoft::WRL::ComPtr<IDWriteTextFormat>> _annotationTextFormats;
     float _uiScale = 1.0f;
     float _textEditFontScale = 0.0f;
     bool _captureBitmapFailed = false;

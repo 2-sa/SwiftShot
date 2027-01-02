@@ -185,20 +185,296 @@ bool OverlayWindow::EnsureWorkingBuffer() {
     return !_workingBuffer.empty();
 }
 
-void OverlayWindow::EnsureAnnotationTextFormat(float fontSize) {
+IDWriteTextFormat* OverlayWindow::GetAnnotationTextFormat(float fontSize) {
     const float clamped = std::clamp(fontSize, 10.0f, 96.0f);
-    if (_annotationTextFormat && std::fabs(_annotationTextFormatSize - clamped) < 0.25f) {
-        return;
+    const int key = static_cast<int>(std::lround(clamped * 10.0f));
+    if (const auto it = _annotationTextFormats.find(key); it != _annotationTextFormats.end()) {
+        return it->second.Get();
     }
     if (!_dwriteFactory) {
-        return;
+        return nullptr;
     }
-    _annotationTextFormat.Reset();
-    if (SUCCEEDED(_dwriteFactory->CreateTextFormat(
+    if (_annotationTextFormats.size() >= 32) {
+        _annotationTextFormats.clear();
+    }
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(_dwriteFactory->CreateTextFormat(
             L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, clamped, L"ar-SA", &_annotationTextFormat))) {
-        _annotationTextFormatSize = clamped;
+            DWRITE_FONT_STRETCH_NORMAL, clamped, L"ar-SA", &fmt))) {
+        return nullptr;
     }
+    auto* raw = fmt.Get();
+    _annotationTextFormats.emplace(key, std::move(fmt));
+    return raw;
+}
+
+void OverlayWindow::ResetActiveStrokeState() noexcept {
+    _activeStrokeDrawnPoints = 0;
+    _activeStrokeHasContent = false;
+}
+
+void OverlayWindow::ClearAnnotations() {
+    _undoStack.Clear();
+    _strokeGeometries.clear();
+    _annotationLayerDirty = true;
+    _annotationLayerHasContent = false;
+    _cachedAnnotationCount = 0;
+}
+
+void OverlayWindow::InvalidateAnnotationLayerIfHasText() {
+    const bool hasText = std::any_of(
+        _undoStack.Items().begin(), _undoStack.Items().end(),
+        [](const AnnotationItem& item) { return item.tool == ToolKind::Text; });
+    if (hasText) {
+        _annotationLayerDirty = true;
+        _cachedAnnotationCount = 0;
+    }
+}
+
+ComPtr<ID2D1PathGeometry> OverlayWindow::BuildStrokeGeometry(const std::vector<PointF>& points) const {
+    if (!_d2dFactory || points.size() < 2) {
+        return nullptr;
+    }
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(_d2dFactory->CreatePathGeometry(&geom))) {
+        return nullptr;
+    }
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink))) {
+        return nullptr;
+    }
+    sink->BeginFigure(D2D1::Point2F(points[0].x, points[0].y), D2D1_FIGURE_BEGIN_HOLLOW);
+    for (size_t i = 1; i < points.size(); ++i) {
+        sink->AddLine(D2D1::Point2F(points[i].x, points[i].y));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (FAILED(sink->Close())) {
+        return nullptr;
+    }
+    return geom;
+}
+
+ComPtr<ID2D1PathGeometry> OverlayWindow::GetOrCreateStrokeGeometry(const AnnotationItem& item) {
+    if (item.points.size() < 2) {
+        return nullptr;
+    }
+    if (item.id != 0) {
+        if (const auto it = _strokeGeometries.find(item.id); it != _strokeGeometries.end()) {
+            return it->second;
+        }
+    }
+    ComPtr<ID2D1PathGeometry> geom = BuildStrokeGeometry(item.points);
+    if (geom && item.id != 0) {
+        if (_strokeGeometries.size() > _undoStack.Items().size() + 64) {
+            _strokeGeometries.clear();
+        }
+        _strokeGeometries.emplace(item.id, geom);
+    }
+    return geom;
+}
+
+bool OverlayWindow::EnsureAnnotationLayer() {
+    if (_annotationLayer && _annotationLayerBrush) {
+        return true;
+    }
+    if (!_rt || _virtualBounds.width <= 0 || _virtualBounds.height <= 0) {
+        return false;
+    }
+    const D2D1_SIZE_F desiredSize = D2D1::SizeF(
+        static_cast<float>(_virtualBounds.width),
+        static_cast<float>(_virtualBounds.height));
+    const D2D1_SIZE_U desiredPixelSize = D2D1::SizeU(
+        static_cast<UINT32>(_virtualBounds.width),
+        static_cast<UINT32>(_virtualBounds.height));
+    const D2D1_PIXEL_FORMAT desiredFormat = D2D1::PixelFormat(
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D2D1_ALPHA_MODE_PREMULTIPLIED);
+    ComPtr<ID2D1BitmapRenderTarget> layer;
+    if (FAILED(_rt->CreateCompatibleRenderTarget(
+            &desiredSize, &desiredPixelSize, &desiredFormat,
+            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &layer))) {
+        return false;
+    }
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(layer->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) {
+        return false;
+    }
+    _annotationLayer = std::move(layer);
+    _annotationLayerBrush = std::move(brush);
+    _annotationLayerDirty = true;
+    _annotationLayerHasContent = false;
+    _cachedAnnotationCount = 0;
+    return true;
+}
+
+bool OverlayWindow::SyncAnnotationLayer() {
+    const auto& items = _undoStack.Items();
+    bool hasRenderable = false;
+    for (const auto& item : items) {
+        if (item.tool != ToolKind::Pixelate) {
+            hasRenderable = true;
+            break;
+        }
+    }
+    if (!hasRenderable) {
+        _annotationLayerDirty = false;
+        _annotationLayerHasContent = false;
+        _cachedAnnotationCount = items.size();
+        return true;
+    }
+
+    if (!EnsureAnnotationLayer()) {
+        return false;
+    }
+
+    const bool fullRebuild = _annotationLayerDirty || !_annotationLayerHasContent || (_cachedAnnotationCount > items.size());
+    if (!fullRebuild && _cachedAnnotationCount == items.size()) {
+        return true;
+    }
+
+    const size_t startIdx = fullRebuild ? 0 : _cachedAnnotationCount;
+    if (!fullRebuild) {
+        bool hasNewRenderable = false;
+        for (size_t i = startIdx; i < items.size(); ++i) {
+            if (items[i].tool != ToolKind::Pixelate) {
+                hasNewRenderable = true;
+                break;
+            }
+        }
+        if (!hasNewRenderable) {
+            _cachedAnnotationCount = items.size();
+            return true;
+        }
+    }
+    _annotationLayer->BeginDraw();
+    _annotationLayer->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (fullRebuild) {
+        _annotationLayer->Clear(D2D1::ColorF(0, 0, 0, 0));
+    }
+    for (size_t i = startIdx; i < items.size(); ++i) {
+        if (items[i].tool != ToolKind::Pixelate) {
+            RenderAnnotation(_annotationLayer.Get(), _annotationLayerBrush.Get(), items[i], 0.0f, 0.0f, _selection);
+        }
+    }
+    const HRESULT hr = _annotationLayer->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+        if (_hwnd) {
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
+        return false;
+    }
+    if (FAILED(hr)) {
+        _annotationLayerDirty = true;
+        return false;
+    }
+
+    _annotationLayerDirty = false;
+    _annotationLayerHasContent = true;
+    _cachedAnnotationCount = items.size();
+    return true;
+}
+
+bool OverlayWindow::EnsureActiveStrokeLayer() {
+    if (_activeStrokeLayer && _activeStrokeBrush) {
+        return true;
+    }
+    if (!_rt || _virtualBounds.width <= 0 || _virtualBounds.height <= 0) {
+        return false;
+    }
+    const D2D1_SIZE_F desiredSize = D2D1::SizeF(
+        static_cast<float>(_virtualBounds.width),
+        static_cast<float>(_virtualBounds.height));
+    const D2D1_SIZE_U desiredPixelSize = D2D1::SizeU(
+        static_cast<UINT32>(_virtualBounds.width),
+        static_cast<UINT32>(_virtualBounds.height));
+    const D2D1_PIXEL_FORMAT desiredFormat = D2D1::PixelFormat(
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D2D1_ALPHA_MODE_PREMULTIPLIED);
+    ComPtr<ID2D1BitmapRenderTarget> layer;
+    if (FAILED(_rt->CreateCompatibleRenderTarget(
+            &desiredSize, &desiredPixelSize, &desiredFormat,
+            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &layer))) {
+        return false;
+    }
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(layer->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush))) {
+        return false;
+    }
+    _activeStrokeLayer = std::move(layer);
+    _activeStrokeBrush = std::move(brush);
+    ResetActiveStrokeState();
+    return true;
+}
+
+bool OverlayWindow::SyncActiveStrokeLayer() {
+    if (!_activeItem ||
+        (_activeItem->tool != ToolKind::Pen && _activeItem->tool != ToolKind::Highlighter)) {
+        return false;
+    }
+    const auto& pts = _activeItem->points;
+    if (pts.empty()) {
+        return false;
+    }
+    if (!EnsureActiveStrokeLayer()) {
+        return false;
+    }
+    if (_activeStrokeDrawnPoints > pts.size()) {
+        ResetActiveStrokeState();
+    }
+    if (_activeStrokeDrawnPoints == pts.size() && _activeStrokeHasContent) {
+        return true;
+    }
+
+    const bool isHighlighter = (_activeItem->tool == ToolKind::Highlighter);
+    const float strokeWidth = isHighlighter ? (_activeItem->strokeWidth * 4.5f) : _activeItem->strokeWidth;
+    const ColorRgba c = _activeItem->color;
+
+    _activeStrokeLayer->BeginDraw();
+    _activeStrokeLayer->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (_activeStrokeDrawnPoints == 0) {
+        _activeStrokeLayer->Clear(D2D1::ColorF(0, 0, 0, 0));
+    }
+    // Draw opaque RGB onto the offscreen layer; final alpha (0.35f for Highlighter) is applied on blit.
+    _activeStrokeBrush->SetColor(D2D1::ColorF(
+        static_cast<float>(c.r) / 255.0f,
+        static_cast<float>(c.g) / 255.0f,
+        static_cast<float>(c.b) / 255.0f,
+        1.0f));
+    _activeStrokeBrush->SetOpacity(1.0f);
+
+    if (_activeStrokeDrawnPoints == 0) {
+        const float r = strokeWidth * 0.5f;
+        _activeStrokeLayer->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(pts[0].x, pts[0].y), r, r),
+            _activeStrokeBrush.Get());
+    }
+    const size_t startIdx = std::max<size_t>(1, _activeStrokeDrawnPoints);
+    for (size_t i = startIdx; i < pts.size(); ++i) {
+        _activeStrokeLayer->DrawLine(
+            D2D1::Point2F(pts[i - 1].x, pts[i - 1].y),
+            D2D1::Point2F(pts[i].x, pts[i].y),
+            _activeStrokeBrush.Get(),
+            strokeWidth,
+            _roundStroke.Get());
+    }
+
+    const HRESULT hr = _activeStrokeLayer->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+        if (_hwnd) {
+            InvalidateRect(_hwnd, nullptr, FALSE);
+        }
+        return false;
+    }
+    if (FAILED(hr)) {
+        ResetActiveStrokeState();
+        return false;
+    }
+
+    _activeStrokeDrawnPoints = pts.size();
+    _activeStrokeHasContent = true;
+    return true;
 }
 
 void OverlayWindow::UpdateInlineTextDirection() {
@@ -282,7 +558,7 @@ bool OverlayWindow::Show() {
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-us", &_badgeFormat);
 
-    EnsureAnnotationTextFormat(18.0f * _uiScale);
+    (void)GetAnnotationTextFormat(18.0f * _uiScale);
 
     // Pre-build static vector icon geometries centered at (0,0) so WM_PAINT allocates zero COM objects.
     if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&_penGlyphGeom))) {
@@ -438,6 +714,15 @@ void OverlayWindow::DiscardDeviceResources() {
     _hueBitmap.Reset();
     _svBitmapHue = -1.0f;
     _captureBitmap.Reset();
+    _annotationLayerBrush.Reset();
+    _annotationLayer.Reset();
+    _annotationLayerDirty = true;
+    _annotationLayerHasContent = false;
+    _cachedAnnotationCount = 0;
+    _activeStrokeBrush.Reset();
+    _activeStrokeLayer.Reset();
+    ResetActiveStrokeState();
+    _strokeGeometries.clear();
     _brush.Reset();
     _rt.Reset();
 }
@@ -450,8 +735,7 @@ void OverlayWindow::ReleaseHeavyResources() {
     _dashedStroke.Reset();
     _roundStroke.Reset();
     _badgeFormat.Reset();
-    _annotationTextFormat.Reset();
-    _annotationTextFormatSize = 0.0f;
+    _annotationTextFormats.clear();
     _dwriteFactory.Reset();
     _d2dFactory.Reset();
     _workingBuffer.Clear();
@@ -543,6 +827,7 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (_isDrawing) {
                 _isDrawing = false;
                 _activeItem.reset();
+                ResetActiveStrokeState();
             }
             InvalidateRect(_hwnd, nullptr, FALSE);
             return 0;
@@ -667,6 +952,22 @@ void OverlayWindow::Render() {
         return;
     }
 
+    bool useAnnotationCache = false;
+    bool useActiveStrokeCache = false;
+    if (_hasSelection && !_selection.empty()) {
+        useAnnotationCache = SyncAnnotationLayer();
+        if (!_rt || !_brush) {
+            return;
+        }
+        if (_activeItem &&
+            (_activeItem->tool == ToolKind::Pen || _activeItem->tool == ToolKind::Highlighter)) {
+            useActiveStrokeCache = SyncActiveStrokeLayer();
+            if (!_rt || !_brush) {
+                return;
+            }
+        }
+    }
+
     _rt->BeginDraw();
     _rt->SetTransform(D2D1::Matrix3x2F::Identity());
     _rt->Clear(D2D1::ColorF(0, 0, 0, 1));
@@ -696,9 +997,18 @@ void OverlayWindow::Render() {
         // Clip and render annotations inside selection.
         const D2D1_RECT_F selF = ToRectF(_selection);
         _rt->PushAxisAlignedClip(selF, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        for (const auto& item : _undoStack.Items()) {
-            if (item.tool != ToolKind::Pixelate) {
-                RenderAnnotation(_rt.Get(), _brush.Get(), item, 0.0f, 0.0f, _selection);
+        if (useAnnotationCache) {
+            if (_annotationLayerHasContent && _annotationLayer) {
+                ComPtr<ID2D1Bitmap> layerBmp;
+                if (SUCCEEDED(_annotationLayer->GetBitmap(&layerBmp)) && layerBmp) {
+                    _rt->DrawBitmap(layerBmp.Get(), D2D1::RectF(0, 0, fullW, fullH));
+                }
+            }
+        } else {
+            for (const auto& item : _undoStack.Items()) {
+                if (item.tool != ToolKind::Pixelate) {
+                    RenderAnnotation(_rt.Get(), _brush.Get(), item, 0.0f, 0.0f, _selection);
+                }
             }
         }
         if (_activeItem) {
@@ -712,6 +1022,13 @@ void OverlayWindow::Render() {
                 _rt->FillRectangle(ToRectF(pr), _brush.Get());
                 _brush->SetColor(HexColor(0x5865F2, 0.9f));
                 _rt->DrawRectangle(ToRectF(pr), _brush.Get(), 1.5f, _dashedStroke.Get());
+            } else if (useActiveStrokeCache && _activeStrokeHasContent && _activeStrokeLayer) {
+                ComPtr<ID2D1Bitmap> activeBmp;
+                if (SUCCEEDED(_activeStrokeLayer->GetBitmap(&activeBmp)) && activeBmp) {
+                    const float alpha = (static_cast<float>(_activeItem->color.a) / 255.0f) *
+                        (_activeItem->tool == ToolKind::Highlighter ? 0.35f : 1.0f);
+                    _rt->DrawBitmap(activeBmp.Get(), D2D1::RectF(0, 0, fullW, fullH), alpha);
+                }
             } else {
                 RenderAnnotation(_rt.Get(), _brush.Get(), *_activeItem, 0.0f, 0.0f, _selection);
             }
@@ -1155,9 +1472,21 @@ void OverlayWindow::RenderAnnotation(
                 const auto p = pt(item.points[0]);
                 const float r = item.strokeWidth * 0.5f;
                 rt->FillEllipse(D2D1::Ellipse(p, r, r), brush);
-            } else {
-                for (size_t i = 1; i < item.points.size(); ++i) {
-                    rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush, item.strokeWidth, _roundStroke.Get());
+            } else if (item.points.size() >= 2) {
+                if (auto geom = GetOrCreateStrokeGeometry(item)) {
+                    if (offsetX != 0.0f || offsetY != 0.0f) {
+                        D2D1::Matrix3x2F saved{};
+                        rt->GetTransform(&saved);
+                        rt->SetTransform(D2D1::Matrix3x2F::Translation(-offsetX, -offsetY) * saved);
+                        rt->DrawGeometry(geom.Get(), brush, item.strokeWidth, _roundStroke.Get());
+                        rt->SetTransform(saved);
+                    } else {
+                        rt->DrawGeometry(geom.Get(), brush, item.strokeWidth, _roundStroke.Get());
+                    }
+                } else {
+                    for (size_t i = 1; i < item.points.size(); ++i) {
+                        rt->DrawLine(pt(item.points[i - 1]), pt(item.points[i]), brush, item.strokeWidth, _roundStroke.Get());
+                    }
                 }
             }
             break;
@@ -1167,17 +1496,15 @@ void OverlayWindow::RenderAnnotation(
                 const auto p = pt(item.points[0]);
                 const float r = item.strokeWidth * 2.25f;
                 rt->FillEllipse(D2D1::Ellipse(p, r, r), brush);
-            } else if (item.points.size() >= 2 && _d2dFactory) {
-                ComPtr<ID2D1PathGeometry> geom;
-                if (SUCCEEDED(_d2dFactory->CreatePathGeometry(&geom))) {
-                    ComPtr<ID2D1GeometrySink> sink;
-                    if (SUCCEEDED(geom->Open(&sink))) {
-                        sink->BeginFigure(pt(item.points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-                        for (size_t i = 1; i < item.points.size(); ++i) {
-                            sink->AddLine(pt(item.points[i]));
-                        }
-                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                        sink->Close();
+            } else if (item.points.size() >= 2) {
+                if (auto geom = GetOrCreateStrokeGeometry(item)) {
+                    if (offsetX != 0.0f || offsetY != 0.0f) {
+                        D2D1::Matrix3x2F saved{};
+                        rt->GetTransform(&saved);
+                        rt->SetTransform(D2D1::Matrix3x2F::Translation(-offsetX, -offsetY) * saved);
+                        rt->DrawGeometry(geom.Get(), brush, item.strokeWidth * 4.5f, _roundStroke.Get());
+                        rt->SetTransform(saved);
+                    } else {
                         rt->DrawGeometry(geom.Get(), brush, item.strokeWidth * 4.5f, _roundStroke.Get());
                     }
                 }
@@ -1219,14 +1546,13 @@ void OverlayWindow::RenderAnnotation(
         }
         case ToolKind::Text: {
             if (!item.text.empty()) {
-                EnsureAnnotationTextFormat(item.fontSize > 0.0f ? item.fontSize : 18.0f);
-                if (_annotationTextFormat) {
+                if (IDWriteTextFormat* textFmt = GetAnnotationTextFormat(item.fontSize > 0.0f ? item.fontSize : 18.0f)) {
                     const bool rtl = ContainsArabic(item.text);
-                    _annotationTextFormat->SetReadingDirection(
+                    textFmt->SetReadingDirection(
                         rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
                     // LEADING aligns to box.right in RTL (matching WS_EX_RIGHT edit box & multi-line wrapping)
                     // and to box.left in LTR, bounded inside the selection so text wraps without clipping off-screen.
-                    _annotationTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    textFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     const auto origin = pt(item.start);
                     const float clipL = static_cast<float>(clipBounds.x);
                     const float clipR = static_cast<float>(clipBounds.right());
@@ -1245,7 +1571,7 @@ void OverlayWindow::RenderAnnotation(
                     rt->DrawTextW(
                         item.text.c_str(),
                         static_cast<UINT32>(item.text.size()),
-                        _annotationTextFormat.Get(),
+                        textFmt,
                         box,
                         brush);
                 }
@@ -1526,6 +1852,7 @@ void OverlayWindow::OnLButtonDown(int x, int y) {
             item.points.push_back(item.start);
         }
         _activeItem = std::move(item);
+        ResetActiveStrokeState();
         SetCapture(_hwnd);
         return;
     }
@@ -1566,7 +1893,7 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         _isSelecting = true;
         CancelInlineText();
         const bool hadWorking = !_workingBuffer.empty();
-        _undoStack.Clear();
+        ClearAnnotations();
         if (hadWorking) {
             _workingBuffer.Clear();
             RebuildCaptureBitmap();
@@ -1609,6 +1936,7 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         const IntRect next = IntRect::FromPoints(l, t, r, b);
         if (next.width >= 4 && next.height >= 4) {
             _selection = next;
+            InvalidateAnnotationLayerIfHasText();
             UpdateToolbarRects();
             InvalidateRect(_hwnd, nullptr, FALSE);
         }
@@ -1622,6 +1950,7 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         int ny = std::clamp(_dragInitialSelection.y + dy, 0, std::max(0, _virtualBounds.height - _dragInitialSelection.height));
         _selection.x = nx;
         _selection.y = ny;
+        InvalidateAnnotationLayerIfHasText();
         UpdateToolbarRects();
         InvalidateRect(_hwnd, nullptr, FALSE);
         return;
@@ -1744,6 +2073,7 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
             _undoStack.Push(std::move(*_activeItem));
         }
         _activeItem.reset();
+        ResetActiveStrokeState();
         InvalidateRect(_hwnd, nullptr, FALSE);
     }
 }
@@ -1757,6 +2087,7 @@ void OverlayWindow::ExecuteUndo() {
         return;
     }
     if (wasPixelate) {
+        _cachedAnnotationCount = std::min(_cachedAnnotationCount, _undoStack.Items().size());
         const bool anyPixelateLeft = std::any_of(
             _undoStack.Items().begin(), _undoStack.Items().end(),
             [](const AnnotationItem& item) { return item.tool == ToolKind::Pixelate; });
@@ -1778,6 +2109,9 @@ void OverlayWindow::ExecuteUndo() {
             }
         }
         RebuildCaptureBitmap();
+    } else {
+        _annotationLayerDirty = true;
+        _cachedAnnotationCount = 0;
     }
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
@@ -1810,6 +2144,7 @@ void OverlayWindow::SelectFullScreen(bool cycleClear) {
     if (_isDrawing) {
         _isDrawing = false;
         _activeItem.reset();
+        ResetActiveStrokeState();
     }
 
     const IntRect fullVirtual{0, 0, _virtualBounds.width, _virtualBounds.height};
@@ -1842,7 +2177,7 @@ void OverlayWindow::SelectFullScreen(bool cycleClear) {
         _selection = IntRect{};
         _activeTool.reset();
         _colorPopoverOpen = false;
-        _undoStack.Clear();
+        ClearAnnotations();
         if (hadWorking) {
             _workingBuffer.Clear();
             RebuildCaptureBitmap();
@@ -1855,12 +2190,14 @@ void OverlayWindow::SelectFullScreen(bool cycleClear) {
         if (hasMultiMonitor) {
             _selection = fullVirtual;
             _hasSelection = true;
+            InvalidateAnnotationLayerIfHasText();
         } else {
             clearToReselect();
         }
     } else {
         _selection = monitorRect;
         _hasSelection = !_selection.empty();
+        InvalidateAnnotationLayerIfHasText();
     }
 
     UpdateToolbarRects();
