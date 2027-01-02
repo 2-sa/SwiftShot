@@ -94,9 +94,10 @@ SettingsStore::SettingsStore(std::filesystem::path filePath)
     : _filePath(std::move(filePath)) {}
 
 AppSettings SettingsStore::Load() const {
-    AppSettings settings = AppSettings::CreateDefault();
+    AppSettings settings;
     std::ifstream in(_filePath, std::ios::binary);
     if (!in.is_open()) {
+        settings.saveDirectory = GetDefaultPicturesSwiftShot();
         return settings;
     }
 
@@ -146,6 +147,9 @@ AppSettings SettingsStore::Load() const {
         } catch (...) {
             // Keep safe defaults for malformed fields.
         }
+    }
+    if (settings.saveDirectory.empty()) {
+        settings.saveDirectory = GetDefaultPicturesSwiftShot();
     }
     return settings;
 }
