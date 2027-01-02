@@ -17,6 +17,7 @@ struct PixelBuffer {
     static PixelBuffer Create(int width, int height);
     bool empty() const noexcept { return width <= 0 || height <= 0 || pixels.empty(); }
     PixelBuffer Crop(const IntRect& rect) const;
+    bool BlitFrom(const PixelBuffer& patch, int dstX, int dstY) noexcept;
     PixelBuffer DeepCopy() const;
     void Clear() noexcept;
 };

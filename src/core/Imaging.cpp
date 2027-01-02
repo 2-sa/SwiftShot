@@ -51,6 +51,32 @@ PixelBuffer PixelBuffer::Crop(const IntRect& rect) const {
     return out;
 }
 
+bool PixelBuffer::BlitFrom(const PixelBuffer& patch, int dstX, int dstY) noexcept {
+    if (empty() || patch.empty()) {
+        return false;
+    }
+    const IntRect dstBounds{0, 0, width, height};
+    const IntRect srcInDst{dstX, dstY, patch.width, patch.height};
+    const IntRect clipped = srcInDst.Intersect(dstBounds);
+    if (clipped.empty()) {
+        return false;
+    }
+
+    const int srcStartX = clipped.x - dstX;
+    const int srcStartY = clipped.y - dstY;
+    const size_t rowBytes = static_cast<size_t>(clipped.width) * 4;
+    for (int row = 0; row < clipped.height; ++row) {
+        const uint8_t* src = patch.pixels.data()
+            + static_cast<size_t>(srcStartY + row) * static_cast<size_t>(patch.stride)
+            + static_cast<size_t>(srcStartX) * 4;
+        uint8_t* dst = pixels.data()
+            + static_cast<size_t>(clipped.y + row) * static_cast<size_t>(stride)
+            + static_cast<size_t>(clipped.x) * 4;
+        std::memcpy(dst, src, rowBytes);
+    }
+    return true;
+}
+
 PixelBuffer PixelBuffer::DeepCopy() const {
     PixelBuffer out;
     if (empty()) {
