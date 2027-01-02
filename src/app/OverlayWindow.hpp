@@ -55,8 +55,6 @@ private:
     void DrawActionGlyph(ID2D1RenderTarget* rt, int index, const D2D1_RECT_F& btnRect, bool enabled);
     void EnsureAnnotationTextFormat(float fontSize);
     void UpdateInlineTextDirection();
-    const PixelBuffer& ActiveBuffer() const noexcept { return _workingBuffer.empty() ? _capture : _workingBuffer; }
-    bool EnsureWorkingBuffer();
     int Scaled(int logical) const noexcept;
     float ScaledF(float logical) const noexcept;
 
@@ -83,7 +81,14 @@ private:
     void SelectFullScreen(bool toggleAllMonitors);
     PixelBuffer ComposeSelection();
     void RebuildCaptureBitmap();
+    bool UpdateCaptureBitmapRegion(const IntRect& region);
+    void RestoreAllPixelatePatches();
     void ReleaseHeavyResources();
+
+    struct PixelatePatch {
+        IntRect rect{};
+        PixelBuffer beforePixels{};
+    };
 
     static LRESULT CALLBACK TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static D2D1_COLOR_F ToD2D(ColorRgba c, float alphaScale = 1.0f);
@@ -91,7 +96,7 @@ private:
 
     IntRect _virtualBounds{};
     PixelBuffer _capture{};
-    PixelBuffer _workingBuffer{};
+    std::vector<PixelatePatch> _pixelatePatches;
     AppSettings _settings{};
     std::function<void()> _onClosed;
     std::function<void(const std::wstring&, const std::wstring&)> _onNotify;

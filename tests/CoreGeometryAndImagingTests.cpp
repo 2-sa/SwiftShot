@@ -100,3 +100,105 @@ SWIFTSHOT_TEST(PixelateFilter_AveragesRegionAndPreservesOutside) {
     ASSERT_EQ(outside[1], static_cast<uint8_t>(22));
     ASSERT_EQ(outside[2], static_cast<uint8_t>(33));
 }
+
+SWIFTSHOT_TEST(PixelBuffer_BlitFromClipsAndPreservesOutside) {
+    PixelBuffer dst = PixelBuffer::Create(6, 6);
+    for (size_t i = 0; i < dst.pixels.size(); ++i) {
+        dst.pixels[i] = static_cast<uint8_t>(i & 0xFF);
+    }
+    PixelBuffer patch = PixelBuffer::Create(3, 3);
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            uint8_t* px = patch.pixels.data() + static_cast<size_t>(y) * patch.stride + static_cast<size_t>(x) * 4;
+            px[0] = static_cast<uint8_t>(10 + x);
+            px[1] = static_cast<uint8_t>(20 + y);
+            px[2] = 0xEE;
+            px[3] = 0xFF;
+        }
+    }
+
+    // Blit partially off-bounds at (-1, 4): should write clipped 2x2 region at (0, 4)..(1, 5).
+    ASSERT_TRUE(dst.BlitFrom(patch, -1, 4));
+    const uint8_t* p04 = dst.pixels.data() + 4 * dst.stride + 0 * 4;
+    ASSERT_EQ(p04[0], static_cast<uint8_t>(11)); // patch(1, 0)
+    ASSERT_EQ(p04[1], static_cast<uint8_t>(20));
+    ASSERT_EQ(p04[2], static_cast<uint8_t>(0xEE));
+    const uint8_t* p15 = dst.pixels.data() + 5 * dst.stride + 1 * 4;
+    ASSERT_EQ(p15[0], static_cast<uint8_t>(12)); // patch(2, 1)
+    ASSERT_EQ(p15[1], static_cast<uint8_t>(21));
+    // Completely outside returns false and does not crash.
+    ASSERT_TRUE(!dst.BlitFrom(patch, 10, 10));
+    ASSERT_TRUE(!dst.BlitFrom(patch, -3, -3));
+}
+
+SWIFTSHOT_TEST(PixelatePatch_OverlappingCommitUndoRedoUndoRestoresBitExactPixels) {
+    // 4K-width-proportional odd-coordinate overlapping test (3840x2160-like odd rects).
+    const int w = 513;
+    const int h = 387;
+    PixelBuffer canvas = PixelBuffer::Create(w, h);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = canvas.pixels.data() + static_cast<size_t>(y) * canvas.stride;
+        for (int x = 0; x < w; ++x) {
+            uint8_t* px = row + static_cast<size_t>(x) * 4;
+            px[0] = static_cast<uint8_t>((x * 7 + y * 3) & 0xFF);
+            px[1] = static_cast<uint8_t>((x * 11 + y * 5) & 0xFF);
+            px[2] = static_cast<uint8_t>((x * 13 + y * 17) & 0xFF);
+            px[3] = 0xFF;
+        }
+    }
+    const std::vector<uint8_t> original = canvas.pixels;
+
+    struct Patch {
+        IntRect rect;
+        PixelBuffer before;
+    };
+    std::vector<Patch> patches;
+    const uint8_t* const basePtr = canvas.pixels.data();
+
+    const IntRect r1{37, 41, 173, 129};
+    const IntRect r2{111, 89, 197, 151}; // Overlaps r1
+    const IntRect r3{19, 17, 255, 211};  // Overlaps both r1 and r2
+
+    auto commit = [&](const IntRect& r, int blockSize) {
+        PixelBuffer before = canvas.Crop(r);
+        ASSERT_TRUE(!before.empty());
+        ASSERT_TRUE(before.pixels.size() < canvas.pixels.size());
+        PixelateFilter::ApplyInPlace(canvas, r, blockSize);
+        patches.push_back(Patch{r, std::move(before)});
+    };
+    auto undo = [&]() {
+        ASSERT_TRUE(!patches.empty());
+        Patch p = std::move(patches.back());
+        patches.pop_back();
+        ASSERT_TRUE(canvas.BlitFrom(p.before, p.rect.x, p.rect.y));
+    };
+
+    commit(r1, 10);
+    const std::vector<uint8_t> afterR1 = canvas.pixels;
+    ASSERT_TRUE(afterR1 != original);
+
+    commit(r2, 12);
+    const std::vector<uint8_t> afterR2 = canvas.pixels;
+    ASSERT_TRUE(afterR2 != afterR1);
+
+    commit(r3, 8);
+    const std::vector<uint8_t> afterR3 = canvas.pixels;
+    ASSERT_TRUE(afterR3 != afterR2);
+
+    // Undo r3 -> exact afterR2
+    undo();
+    ASSERT_TRUE(canvas.pixels == afterR2);
+
+    // Redo r3 -> exact afterR3
+    commit(r3, 8);
+    ASSERT_TRUE(canvas.pixels == afterR3);
+
+    // Undo r3 -> r2 -> r1 -> bit-exact original, and canvas buffer was never reallocated.
+    undo();
+    ASSERT_TRUE(canvas.pixels == afterR2);
+    undo();
+    ASSERT_TRUE(canvas.pixels == afterR1);
+    undo();
+    ASSERT_TRUE(canvas.pixels == original);
+    ASSERT_TRUE(canvas.pixels.data() == basePtr);
+}

@@ -177,14 +177,6 @@ float OverlayWindow::ScaledF(float logical) const noexcept {
     return logical * _uiScale;
 }
 
-bool OverlayWindow::EnsureWorkingBuffer() {
-    if (!_workingBuffer.empty()) {
-        return true;
-    }
-    _workingBuffer = _capture.DeepCopy();
-    return !_workingBuffer.empty();
-}
-
 void OverlayWindow::EnsureAnnotationTextFormat(float fontSize) {
     const float clamped = std::clamp(fontSize, 10.0f, 96.0f);
     if (_annotationTextFormat && std::fabs(_annotationTextFormatSize - clamped) < 0.25f) {
@@ -410,12 +402,11 @@ bool OverlayWindow::CreateDeviceResources() {
 void OverlayWindow::RebuildCaptureBitmap() {
     _captureBitmap.Reset();
     _captureBitmapFailed = false;
-    const PixelBuffer& src = ActiveBuffer();
-    if (!_rt || src.empty()) {
+    if (!_rt || _capture.empty()) {
         return;
     }
     const UINT32 maxDim = _rt->GetMaximumBitmapSize();
-    if (static_cast<UINT32>(src.width) > maxDim || static_cast<UINT32>(src.height) > maxDim) {
+    if (static_cast<UINT32>(_capture.width) > maxDim || static_cast<UINT32>(_capture.height) > maxDim) {
         _captureBitmapFailed = true;
         return;
     }
@@ -423,13 +414,76 @@ void OverlayWindow::RebuildCaptureBitmap() {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
         96.0f, 96.0f);
     const HRESULT hr = _rt->CreateBitmap(
-        D2D1::SizeU(static_cast<UINT32>(src.width), static_cast<UINT32>(src.height)),
-        src.pixels.data(),
-        static_cast<UINT32>(src.stride),
+        D2D1::SizeU(static_cast<UINT32>(_capture.width), static_cast<UINT32>(_capture.height)),
+        _capture.pixels.data(),
+        static_cast<UINT32>(_capture.stride),
         bmpProps,
         &_captureBitmap);
     if (FAILED(hr) || !_captureBitmap) {
         _captureBitmapFailed = true;
+    }
+}
+
+bool OverlayWindow::UpdateCaptureBitmapRegion(const IntRect& region) {
+    if (!_rt || _capture.empty()) {
+        return false;
+    }
+    if (!_captureBitmap) {
+        RebuildCaptureBitmap();
+        return false;
+    }
+    const IntRect bounds{0, 0, _capture.width, _capture.height};
+    const IntRect clipped = region.Intersect(bounds);
+    if (clipped.empty()) {
+        return true;
+    }
+    const D2D1_RECT_U dstRect = D2D1::RectU(
+        static_cast<UINT32>(clipped.x),
+        static_cast<UINT32>(clipped.y),
+        static_cast<UINT32>(clipped.right()),
+        static_cast<UINT32>(clipped.bottom()));
+    const uint8_t* srcPtr = _capture.pixels.data()
+        + static_cast<size_t>(clipped.y) * static_cast<size_t>(_capture.stride)
+        + static_cast<size_t>(clipped.x) * 4;
+    const HRESULT hr = _captureBitmap->CopyFromMemory(
+        &dstRect,
+        srcPtr,
+        static_cast<UINT32>(_capture.stride));
+    if (SUCCEEDED(hr)) {
+        return true;
+    }
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+        return false;
+    }
+    RebuildCaptureBitmap();
+    return false;
+}
+
+void OverlayWindow::RestoreAllPixelatePatches() {
+    if (_pixelatePatches.empty()) {
+        return;
+    }
+    std::vector<IntRect> dirtyRects;
+    dirtyRects.reserve(_pixelatePatches.size());
+    for (auto it = _pixelatePatches.rbegin(); it != _pixelatePatches.rend(); ++it) {
+        if (_capture.BlitFrom(it->beforePixels, it->rect.x, it->rect.y)) {
+            dirtyRects.push_back(it->rect);
+        }
+    }
+    _pixelatePatches.clear();
+    _pixelatePatches.shrink_to_fit();
+    if (dirtyRects.empty()) {
+        return;
+    }
+    if (!_captureBitmap) {
+        RebuildCaptureBitmap();
+        return;
+    }
+    for (const IntRect& rect : dirtyRects) {
+        if (!UpdateCaptureBitmapRegion(rect)) {
+            break;
+        }
     }
 }
 
@@ -454,7 +508,8 @@ void OverlayWindow::ReleaseHeavyResources() {
     _annotationTextFormatSize = 0.0f;
     _dwriteFactory.Reset();
     _d2dFactory.Reset();
-    _workingBuffer.Clear();
+    _pixelatePatches.clear();
+    _pixelatePatches.shrink_to_fit();
     _capture.Clear();
     _undoStack.Clear();
 }
@@ -1565,12 +1620,8 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         _pendingReselect = false;
         _isSelecting = true;
         CancelInlineText();
-        const bool hadWorking = !_workingBuffer.empty();
         _undoStack.Clear();
-        if (hadWorking) {
-            _workingBuffer.Clear();
-            RebuildCaptureBitmap();
-        }
+        RestoreAllPixelatePatches();
         _selection = IntRect::FromPoints(_dragStart.x, _dragStart.y, cx, cy);
         _hasSelection = !_selection.empty();
         UpdateToolbarRects();
@@ -1721,18 +1772,23 @@ void OverlayWindow::OnLButtonUp(int x, int y) {
     if (_isDrawing && _activeItem) {
         _isDrawing = false;
         if (_activeItem->tool == ToolKind::Pixelate) {
+            const IntRect bounds{0, 0, _capture.width, _capture.height};
             const IntRect region = IntRect::FromPoints(
                 static_cast<int>(_activeItem->start.x),
                 static_cast<int>(_activeItem->start.y),
                 static_cast<int>(_activeItem->end.x),
-                static_cast<int>(_activeItem->end.y)).Intersect(_selection);
-            if (!region.empty() && EnsureWorkingBuffer()) {
-                // Store clipped bounds so Undo replay never pixelates outside the selection.
-                _activeItem->start = PointF{static_cast<float>(region.x), static_cast<float>(region.y)};
-                _activeItem->end = PointF{static_cast<float>(region.right()), static_cast<float>(region.bottom())};
-                PixelateFilter::ApplyInPlace(_workingBuffer, region, _activeItem->pixelBlockSize);
-                RebuildCaptureBitmap();
-                _undoStack.Push(std::move(*_activeItem));
+                static_cast<int>(_activeItem->end.y)).Intersect(_selection).Intersect(bounds);
+            if (!region.empty()) {
+                PixelBuffer before = _capture.Crop(region);
+                if (!before.empty()) {
+                    // Store clipped bounds so Redo never pixelates outside the selection.
+                    _activeItem->start = PointF{static_cast<float>(region.x), static_cast<float>(region.y)};
+                    _activeItem->end = PointF{static_cast<float>(region.right()), static_cast<float>(region.bottom())};
+                    PixelateFilter::ApplyInPlace(_capture, region, _activeItem->pixelBlockSize);
+                    _pixelatePatches.push_back(PixelatePatch{region, std::move(before)});
+                    UpdateCaptureBitmapRegion(region);
+                    _undoStack.Push(std::move(*_activeItem));
+                }
             }
         } else if (_activeItem->tool == ToolKind::Line || _activeItem->tool == ToolKind::Arrow || _activeItem->tool == ToolKind::Rectangle) {
             const float dx = _activeItem->end.x - _activeItem->start.x;
@@ -1756,28 +1812,11 @@ void OverlayWindow::ExecuteUndo() {
     if (!_undoStack.Undo()) {
         return;
     }
-    if (wasPixelate) {
-        const bool anyPixelateLeft = std::any_of(
-            _undoStack.Items().begin(), _undoStack.Items().end(),
-            [](const AnnotationItem& item) { return item.tool == ToolKind::Pixelate; });
-        if (!anyPixelateLeft) {
-            _workingBuffer.Clear();
-        } else {
-            _workingBuffer = _capture.DeepCopy();
-            if (!_workingBuffer.empty()) {
-                for (const auto& item : _undoStack.Items()) {
-                    if (item.tool == ToolKind::Pixelate) {
-                        const IntRect region = IntRect::FromPoints(
-                            static_cast<int>(item.start.x),
-                            static_cast<int>(item.start.y),
-                            static_cast<int>(item.end.x),
-                            static_cast<int>(item.end.y));
-                        PixelateFilter::ApplyInPlace(_workingBuffer, region, item.pixelBlockSize);
-                    }
-                }
-            }
-        }
-        RebuildCaptureBitmap();
+    if (wasPixelate && !_pixelatePatches.empty()) {
+        PixelatePatch patch = std::move(_pixelatePatches.back());
+        _pixelatePatches.pop_back();
+        _capture.BlitFrom(patch.beforePixels, patch.rect.x, patch.rect.y);
+        UpdateCaptureBitmapRegion(patch.rect);
     }
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
@@ -1786,15 +1825,28 @@ void OverlayWindow::ExecuteRedo() {
     if (!_undoStack.Redo()) {
         return;
     }
-    if (!_undoStack.Items().empty() && _undoStack.Items().back().tool == ToolKind::Pixelate && EnsureWorkingBuffer()) {
+    if (!_undoStack.Items().empty() && _undoStack.Items().back().tool == ToolKind::Pixelate) {
         const auto& item = _undoStack.Items().back();
+        const IntRect bounds{0, 0, _capture.width, _capture.height};
         const IntRect region = IntRect::FromPoints(
             static_cast<int>(item.start.x),
             static_cast<int>(item.start.y),
             static_cast<int>(item.end.x),
-            static_cast<int>(item.end.y));
-        PixelateFilter::ApplyInPlace(_workingBuffer, region, item.pixelBlockSize);
-        RebuildCaptureBitmap();
+            static_cast<int>(item.end.y)).Intersect(bounds);
+        if (!region.empty()) {
+            PixelBuffer before = _capture.Crop(region);
+            if (!before.empty()) {
+                PixelateFilter::ApplyInPlace(_capture, region, item.pixelBlockSize);
+                _pixelatePatches.push_back(PixelatePatch{region, std::move(before)});
+                UpdateCaptureBitmapRegion(region);
+            } else {
+                _undoStack.Undo();
+                return;
+            }
+        } else {
+            _undoStack.Undo();
+            return;
+        }
     }
     InvalidateRect(_hwnd, nullptr, FALSE);
 }
@@ -1837,16 +1889,12 @@ void OverlayWindow::SelectFullScreen(bool cycleClear) {
     const bool hasMultiMonitor = !(monitorRect == fullVirtual);
     auto clearToReselect = [&]() {
         CancelInlineText();
-        const bool hadWorking = !_workingBuffer.empty();
         _hasSelection = false;
         _selection = IntRect{};
         _activeTool.reset();
         _colorPopoverOpen = false;
         _undoStack.Clear();
-        if (hadWorking) {
-            _workingBuffer.Clear();
-            RebuildCaptureBitmap();
-        }
+        RestoreAllPixelatePatches();
     };
 
     if (cycleClear && _hasSelection && _selection == fullVirtual) {
@@ -1960,7 +2008,7 @@ PixelBuffer OverlayWindow::ComposeSelection() {
         return PixelBuffer{};
     }
 
-    PixelBuffer crop = ActiveBuffer().Crop(_selection);
+    PixelBuffer crop = _capture.Crop(_selection);
     if (crop.empty()) {
         return PixelBuffer{};
     }
