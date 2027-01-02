@@ -36,23 +36,24 @@ int wmain(int argc, wchar_t** argv) {
         return 4;
     }
 
+    // Single-pass MSZIP compression into an upper-bound buffer (avoids running Compress twice).
+    // If incompressible data exceeds the initial estimate, resize to the required size and retry once.
+    const size_t initialCap = raw.size() + raw.size() / 4 + 4096;
+    std::vector<uint8_t> compressed(initialCap);
     SIZE_T compressedSize = 0;
-    const BOOL sizeQueryOk = Compress(compressor, raw.data(), raw.size(), nullptr, 0, &compressedSize);
-    if (!sizeQueryOk && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-        std::wcerr << L"Compress size query failed: " << GetLastError() << L"\n";
-        CloseCompressor(compressor);
-        return 5;
-    }
-    if (compressedSize == 0) {
-        std::wcerr << L"Compress returned zero buffer size.\n";
-        CloseCompressor(compressor);
-        return 5;
-    }
-    std::vector<uint8_t> compressed(compressedSize);
     if (!Compress(compressor, raw.data(), raw.size(), compressed.data(), compressed.size(), &compressedSize)) {
-        std::wcerr << L"Compress failed: " << GetLastError() << L"\n";
-        CloseCompressor(compressor);
-        return 5;
+        const DWORD err = GetLastError();
+        if (err != ERROR_INSUFFICIENT_BUFFER || compressedSize == 0) {
+            std::wcerr << L"Compress failed: " << err << L"\n";
+            CloseCompressor(compressor);
+            return 5;
+        }
+        compressed.resize(compressedSize);
+        if (!Compress(compressor, raw.data(), raw.size(), compressed.data(), compressed.size(), &compressedSize)) {
+            std::wcerr << L"Compress failed: " << GetLastError() << L"\n";
+            CloseCompressor(compressor);
+            return 5;
+        }
     }
     CloseCompressor(compressor);
 
