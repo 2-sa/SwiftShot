@@ -139,3 +139,29 @@ target_compile_definitions(swiftshot_tests PRIVATE
 )
 
 add_test(NAME swiftshot_tests COMMAND swiftshot_tests)
+
+# ------------------------------------------------------------------------------
+# 10WH Baseline Benchmark Harness (SwiftShotBench.exe)
+# ------------------------------------------------------------------------------
+add_executable(SwiftShotBench
+    bench/SwiftShotBench.cpp
+    src/app/ImageExportService.cpp
+    src/app/UpdateService.cpp
+)
+target_link_libraries(SwiftShotBench PRIVATE
+    swiftshot_core
+    d2d1
+    dwrite
+    windowscodecs
+    ole32
+    oleaut32
+    gdi32
+    user32
+    psapi
+    bcrypt
+    cabinet
+    advapi32
+    shell32
+    winhttp
+)
+target_include_directories(SwiftShotBench PRIVATE "${CMAKE_SOURCE_DIR}/src")

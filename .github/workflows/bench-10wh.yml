@@ -1,0 +1,67 @@
+name: 10WH Baseline Benchmark
+
+on:
+  push:
+    branches:
+      - '10wh/baseline-bench'
+      - '10wh/*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (x64 MSVC static CRT)
+        run: cmake -B build -A x64
+
+      - name: Build Release (SwiftShot, SwiftShot-Setup, swiftshot_tests, SwiftShotBench)
+        run: cmake --build build --config Release --parallel
+
+      - name: Run unit and privacy audit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Cold SwiftShot.exe & SwiftShot-Setup.exe size + dumpbin /imports DLL check
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "build/Release/SwiftShot.exe"
+          $setup = Resolve-Path "build/Release/SwiftShot-Setup.exe"
+          Write-Host "=== [12] Binary Sizes & Eagerly Loaded DLL Imports ==="
+          Write-Host ("SwiftShot.exe:       {0:N0} bytes ({1:N1} KB)" -f (Get-Item $exe).Length, ((Get-Item $exe).Length / 1KB))
+          Write-Host ("SwiftShot-Setup.exe: {0:N0} bytes ({1:N1} KB)" -f (Get-Item $setup).Length, ((Get-Item $setup).Length / 1KB))
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" | Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } | Select-Object -First 1 -ExpandProperty FullName
+
+          if ($dumpbin) {
+            $imports = & $dumpbin /imports $exe
+            $dlls = $imports | Select-String -Pattern '^\s+([A-Za-z0-9_\-\.]+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            Write-Host ("SwiftShot.exe eagerly loaded DLL count: {0}" -f $dlls.Count)
+            $dlls | ForEach-Object { Write-Host ("  - {0}" -f $_) }
+
+            $setupImports = & $dumpbin /imports $setup
+            $setupDlls = $setupImports | Select-String -Pattern '^\s+([A-Za-z0-9_\-\.]+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            Write-Host ("SwiftShot-Setup.exe eagerly loaded DLL count: {0}" -f $setupDlls.Count)
+            $setupDlls | ForEach-Object { Write-Host ("  - {0}" -f $_) }
+          } else {
+            Write-Host "WARNING: dumpbin.exe not found"
+          }
+
+      - name: Run SwiftShotBench (Release)
+        shell: pwsh
+        run: |
+          & "build/Release/SwiftShotBench.exe" --exe "build/Release/SwiftShot.exe" | Tee-Object -FilePath "bench-results.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-10wh-results
+          path: bench-results.txt
