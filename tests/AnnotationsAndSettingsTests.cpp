@@ -68,6 +68,34 @@ SWIFTSHOT_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
     ASSERT_EQ(stack.Items().back().tool, ToolKind::Rectangle);
 }
 
+SWIFTSHOT_TEST(UndoRedoStack_AssignsStableUniqueIdsAcrossUndoRedo) {
+    UndoRedoStack stack;
+
+    AnnotationItem first;
+    first.tool = ToolKind::Pen;
+    stack.Push(first);
+
+    AnnotationItem second;
+    second.tool = ToolKind::Highlighter;
+    stack.Push(second);
+
+    const uint64_t id1 = stack.Items()[0].id;
+    const uint64_t id2 = stack.Items()[1].id;
+    ASSERT_TRUE(id1 != 0);
+    ASSERT_TRUE(id2 > id1);
+
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(stack.Redo());
+    ASSERT_EQ(stack.Items()[0].id, id1);
+    ASSERT_EQ(stack.Items()[1].id, id2);
+
+    ASSERT_TRUE(stack.Undo());
+    AnnotationItem third;
+    third.tool = ToolKind::Pen;
+    stack.Push(third);
+    ASSERT_TRUE(stack.Items()[1].id > id2);
+}
+
 SWIFTSHOT_TEST(ToolbarPositioner_PlacesBarsAndClampsNearEdges) {
     const IntRect monitor{0, 0, 1920, 1080};
     const IntRect sel{400, 300, 500, 300};

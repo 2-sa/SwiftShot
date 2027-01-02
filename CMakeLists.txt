@@ -131,8 +131,9 @@ add_executable(swiftshot_tests
     tests/UpdateManifestTests.cpp
     tests/PrivacyAuditTests.cpp
     tests/StressAndHardeningTests.cpp
+    tests/RenderCacheTests.cpp
 )
-target_link_libraries(swiftshot_tests PRIVATE swiftshot_core)
+target_link_libraries(swiftshot_tests PRIVATE swiftshot_core d2d1 dwrite windowscodecs ole32)
 target_include_directories(swiftshot_tests PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_compile_definitions(swiftshot_tests PRIVATE
     "SWIFTSHOT_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\""
