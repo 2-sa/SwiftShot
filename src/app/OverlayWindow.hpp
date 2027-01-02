@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace swiftshot {
 
@@ -37,11 +38,13 @@ private:
 
     bool CreateDeviceResources();
     void DiscardDeviceResources();
-    void Render();
+    void Render(const RECT* dirtyRect = nullptr);
     void RenderToolbarVertical(const IntRect& rect);
     void RenderToolbarHorizontal(const IntRect& rect);
     void RenderColorPopover();
-    void EnsureColorPickerBitmaps();
+    void EnsureColorPickerResources();
+    void SetActiveColor(ColorRgba c);
+    void InvalidateIntRect(const IntRect& r, int inflatePx = 2) const;
     void UpdateColorFromSv(int x, int y);
     void UpdateColorFromHue(int y);
     void RenderAnnotation(
@@ -103,12 +106,22 @@ private:
     HBRUSH _textEditBg = nullptr;
     HBRUSH _textEditLightBg = nullptr;
     HCURSOR _penCursor = nullptr;
+    HCURSOR _cursorArrow = nullptr;
+    HCURSOR _cursorCross = nullptr;
+    HCURSOR _cursorIbeam = nullptr;
+    HCURSOR _cursorSizeAll = nullptr;
+    HCURSOR _cursorSizeNwSe = nullptr;
+    HCURSOR _cursorSizeNeSw = nullptr;
+    HCURSOR _cursorSizeNs = nullptr;
+    HCURSOR _cursorSizeWe = nullptr;
+    HCURSOR _lastCursor = nullptr;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> _d2dFactory;
     Microsoft::WRL::ComPtr<IDWriteFactory> _dwriteFactory;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> _rt;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> _captureBitmap;
-    Microsoft::WRL::ComPtr<ID2D1Bitmap> _svBitmap;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> _svHueBrush;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> _svBlackBrush;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> _hueBitmap;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> _brush;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> _dashedStroke;
@@ -122,6 +135,10 @@ private:
     float _uiScale = 1.0f;
     float _textEditFontScale = 0.0f;
     bool _captureBitmapFailed = false;
+    bool _hasPresentedFullFrame = false;
+    bool _trackingMouseLeave = false;
+    HMONITOR _cachedMonitor = nullptr;
+    IntRect _cachedMonitorLocal{};
 
     bool _initialFullScreen = false;
     bool _hasSelection = false;
@@ -137,10 +154,11 @@ private:
 
     std::optional<ToolKind> _activeTool;
     ColorRgba _activeColor{};
+    std::wstring _activeColorHexW;
     float _pickerHue = 0.0f;
     float _pickerSat = 1.0f;
     float _pickerVal = 1.0f;
-    float _svBitmapHue = -1.0f;
+    float _svBrushHue = -1.0f;
     bool _draggingSv = false;
     bool _draggingHue = false;
     bool _colorPopoverOpen = false;

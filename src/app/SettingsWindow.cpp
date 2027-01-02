@@ -324,14 +324,19 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             OnMouseMove(
                 static_cast<int>(GET_X_LPARAM(lParam) / scale),
                 static_cast<int>(GET_Y_LPARAM(lParam) / scale));
-            TRACKMOUSEEVENT tme{};
-            tme.cbSize = sizeof(tme);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = _hwnd;
-            TrackMouseEvent(&tme);
+            if (!_trackingMouseLeave) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = _hwnd;
+                if (TrackMouseEvent(&tme)) {
+                    _trackingMouseLeave = true;
+                }
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
+            _trackingMouseLeave = false;
             if (_hoverId != -1) {
                 _hoverId = -1;
                 InvalidateRect(_hwnd, nullptr, FALSE);
