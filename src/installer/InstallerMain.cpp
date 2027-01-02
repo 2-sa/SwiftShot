@@ -2,20 +2,17 @@
 #include "installer/Resource.h"
 
 #include <Windows.h>
-#include <d2d1.h>
 #include <dwmapi.h>
-#include <dwrite.h>
-#include <wincodec.h>
+#include <objbase.h>
 #include <windowsx.h>
-#include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
-using Microsoft::WRL::ComPtr;
 using swiftshot::installer::InstallEngine;
 using swiftshot::installer::InstallResult;
 
@@ -24,6 +21,16 @@ namespace {
 constexpr wchar_t kClassName[] = L"SwiftShotSetupSplash";
 constexpr UINT kMsgProgress = WM_APP + 1;
 constexpr UINT kMsgDone = WM_APP + 2;
+
+// Discord dark palette.
+constexpr COLORREF kColBg = RGB(0x1E, 0x1F, 0x22);
+constexpr COLORREF kColSurface = RGB(0x2B, 0x2D, 0x31);
+constexpr COLORREF kColBorder = RGB(0x31, 0x33, 0x38);
+constexpr COLORREF kColAccent = RGB(0x58, 0x65, 0xF2);
+constexpr COLORREF kColSuccess = RGB(0x57, 0xF2, 0x87);
+constexpr COLORREF kColError = RGB(0xF2, 0x3F, 0x43);
+constexpr COLORREF kColTextPrimary = RGB(0xF2, 0xF3, 0xF5);
+constexpr COLORREF kColTextMuted = RGB(0x94, 0x9B, 0xA4);
 
 struct ProgressPayload {
     int percent;
@@ -50,154 +57,253 @@ struct SplashState {
     std::wstring errorDetail;
     std::shared_ptr<SplashAlive> alive = std::make_shared<SplashAlive>();
 
-    ComPtr<ID2D1Factory> d2d;
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<ID2D1HwndRenderTarget> rt;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<ID2D1Bitmap> iconBmp;
-    ComPtr<IDWriteTextFormat> titleFmt;
-    ComPtr<IDWriteTextFormat> statusFmt;
-    ComPtr<IDWriteTextFormat> errFmt;
+    // Cached GDI resources (rebuilt on DPI / size change).
+    HDC memDc = nullptr;
+    HBITMAP dib = nullptr;
+    HBITMAP oldDib = nullptr;
+    int bufW = 0;
+    int bufH = 0;
+    HFONT titleFont = nullptr;
+    HFONT statusFont = nullptr;
+    HFONT errFont = nullptr;
+    HICON appIcon = nullptr;
+    float cachedDpiScale = 0.0f;
+
+    void ReleaseSurface() {
+        if (memDc) {
+            if (oldDib) {
+                SelectObject(memDc, oldDib);
+                oldDib = nullptr;
+            }
+            DeleteDC(memDc);
+            memDc = nullptr;
+        }
+        if (dib) {
+            DeleteObject(dib);
+            dib = nullptr;
+        }
+        bufW = 0;
+        bufH = 0;
+    }
+
+    void ReleaseDpiResources() {
+        if (titleFont) {
+            DeleteObject(titleFont);
+            titleFont = nullptr;
+        }
+        if (statusFont) {
+            DeleteObject(statusFont);
+            statusFont = nullptr;
+        }
+        if (errFont) {
+            DeleteObject(errFont);
+            errFont = nullptr;
+        }
+        if (appIcon) {
+            DestroyIcon(appIcon);
+            appIcon = nullptr;
+        }
+        cachedDpiScale = 0.0f;
+    }
+
+    ~SplashState() {
+        ReleaseSurface();
+        ReleaseDpiResources();
+    }
 };
 
 SplashState* g_state = nullptr;
 
-D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
-    return D2D1::ColorF(
-        static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
-        static_cast<float>(rgb & 0xFF) / 255.0f,
-        a);
+int ScalePx(float dip, float scale) {
+    return static_cast<int>(std::lround(dip * scale));
 }
 
-ComPtr<ID2D1Bitmap> LoadInstallerIconBitmap(ID2D1RenderTarget* rt) {
-    if (!rt) return nullptr;
-    HICON hIcon = static_cast<HICON>(LoadImageW(
+HFONT CreateUiFont(float dipSize, int weight, float scale) {
+    const int pxHeight = -std::max(1, ScalePx(dipSize, scale));
+    return CreateFontW(
+        pxHeight, 0, 0, 0, weight,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        L"Segoe UI");
+}
+
+void EnsureDpiResources(SplashState& s) {
+    if (s.titleFont && std::fabs(s.cachedDpiScale - s.dpiScale) < 0.001f) {
+        return;
+    }
+    s.ReleaseDpiResources();
+    s.titleFont = CreateUiFont(20.0f, FW_BOLD, s.dpiScale);
+    s.statusFont = CreateUiFont(12.5f, FW_MEDIUM, s.dpiScale);
+    s.errFont = CreateUiFont(10.5f, FW_NORMAL, s.dpiScale);
+    const int iconPx = std::max(16, ScalePx(68.0f, s.dpiScale));
+    s.appIcon = static_cast<HICON>(LoadImageW(
         GetModuleHandleW(nullptr),
         MAKEINTRESOURCEW(IDI_INSTALLER),
-        IMAGE_ICON, 128, 128, LR_DEFAULTCOLOR));
-    if (!hIcon) return nullptr;
-
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IWICBitmap> wicBmp;
-    ComPtr<IWICFormatConverter> converter;
-    ComPtr<ID2D1Bitmap> d2dBmp;
-
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
-        SUCCEEDED(wic->CreateBitmapFromHICON(hIcon, &wicBmp)) &&
-        SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
-        SUCCEEDED(converter->Initialize(
-            wicBmp.Get(),
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr, 0.0,
-            WICBitmapPaletteTypeCustom))) {
-        rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &d2dBmp);
-    }
-
-    DestroyIcon(hIcon);
-    return d2dBmp;
+        IMAGE_ICON, iconPx, iconPx, LR_DEFAULTCOLOR));
+    s.cachedDpiScale = s.dpiScale;
 }
 
-void EnsureRt(SplashState& s) {
-    if (s.rt || !s.hwnd || !s.d2d) return;
+bool EnsureBackBuffer(SplashState& s, HDC targetDc, int pxW, int pxH) {
+    if (s.memDc && s.dib && s.bufW == pxW && s.bufH == pxH) {
+        return true;
+    }
+    s.ReleaseSurface();
+    s.memDc = CreateCompatibleDC(targetDc);
+    if (!s.memDc) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = pxW;
+    bmi.bmiHeader.biHeight = -pxH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    s.dib = CreateDIBSection(targetDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!s.dib) {
+        DeleteDC(s.memDc);
+        s.memDc = nullptr;
+        return false;
+    }
+    s.oldDib = static_cast<HBITMAP>(SelectObject(s.memDc, s.dib));
+    s.bufW = pxW;
+    s.bufH = pxH;
+    return true;
+}
+
+void DrawRoundedBox(HDC dc, int x, int y, int w, int h, int radius, COLORREF fill, bool doFill, COLORREF stroke, int strokeWidth) {
+    HBRUSH brush = doFill ? CreateSolidBrush(fill) : nullptr;
+    HPEN pen = (strokeWidth > 0) ? CreatePen(PS_SOLID, strokeWidth, stroke) : nullptr;
+
+    HGDIOBJ oldBrush = SelectObject(dc, brush ? static_cast<HGDIOBJ>(brush) : GetStockObject(NULL_BRUSH));
+    HGDIOBJ oldPen = SelectObject(dc, pen ? static_cast<HGDIOBJ>(pen) : GetStockObject(NULL_PEN));
+
+    const int diam = std::max(0, radius * 2);
+    RoundRect(dc, x, y, x + w, y + h, diam, diam);
+
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    if (pen) DeleteObject(pen);
+    if (brush) DeleteObject(brush);
+}
+
+void RenderSplash(SplashState& s, HDC targetDc) {
+    if (!s.hwnd || !targetDc) return;
+
     RECT rc{};
     GetClientRect(s.hwnd, &rc);
-    const UINT32 pxW = static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left));
-    const UINT32 pxH = static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top));
-    s.d2d->CreateHwndRenderTarget(
-        D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f),
-        D2D1::HwndRenderTargetProperties(s.hwnd, D2D1::SizeU(pxW, pxH)),
-        &s.rt);
-    if (s.rt) {
-        s.rt->CreateSolidColorBrush(Hex(0xFFFFFF), &s.brush);
-        s.iconBmp = LoadInstallerIconBitmap(s.rt.Get());
-    }
-}
+    const int pxW = std::max<int>(1, static_cast<int>(rc.right - rc.left));
+    const int pxH = std::max<int>(1, static_cast<int>(rc.bottom - rc.top));
 
-void RenderSplash(SplashState& s) {
-    EnsureRt(s);
-    if (!s.rt || !s.brush) return;
+    if (!EnsureBackBuffer(s, targetDc, pxW, pxH)) return;
+    EnsureDpiResources(s);
 
-    s.rt->BeginDraw();
-    s.rt->SetTransform(D2D1::Matrix3x2F::Scale(s.dpiScale, s.dpiScale));
-    s.rt->Clear(Hex(0x1E1F22));
+    HDC dc = s.memDc;
+    const float sc = s.dpiScale;
+    auto S = [sc](float dip) { return ScalePx(dip, sc); };
 
-    auto fillRound = [&](float x, float y, float w, float h, float r, D2D1_COLOR_F c) {
-        s.brush->SetColor(c);
-        s.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), s.brush.Get());
-    };
-    auto strokeRound = [&](float x, float y, float w, float h, float r, D2D1_COLOR_F c, float wdt = 1.0f) {
-        s.brush->SetColor(c);
-        s.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), s.brush.Get(), wdt);
-    };
+    // Fill background.
+    HBRUSH bgBrush = CreateSolidBrush(kColBg);
+    RECT fullRc{0, 0, pxW, pxH};
+    FillRect(dc, &fullRc, bgBrush);
+    DeleteObject(bgBrush);
 
-    strokeRound(0.5f, 0.5f, static_cast<float>(s.width) - 1.0f, static_cast<float>(s.height) - 1.0f, 12.0f, Hex(0x313338), 1.0f);
+    // Outer border.
+    const int borderW = std::max(1, S(1.0f));
+    DrawRoundedBox(dc, 0, 0, pxW, pxH, S(12.0f), kColBg, false, kColBorder, borderW);
 
-    if (!s.uninstallMode && s.iconBmp) {
-        s.rt->DrawBitmap(
-            s.iconBmp.Get(),
-            D2D1::RectF(126.0f, 44.0f, 194.0f, 112.0f),
-            1.0f,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // App icon.
+    if (!s.uninstallMode && s.appIcon) {
+        const int iconSize = S(68.0f);
+        DrawIconEx(dc, S(126.0f), S(44.0f), s.appIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
     }
 
+    SetBkMode(dc, TRANSPARENT);
+
+    // Title.
     const float titleY = s.uninstallMode ? 36.0f : 126.0f;
-    s.brush->SetColor(Hex(0xF2F3F5));
-    if (s.titleFmt) {
-        constexpr wchar_t kTitle[] = L"SwiftShot";
-        s.rt->DrawTextW(kTitle, static_cast<UINT32>(wcslen(kTitle)), s.titleFmt.Get(), D2D1::RectF(20, titleY, static_cast<float>(s.width) - 20, titleY + 30), s.brush.Get());
+    if (s.titleFont) {
+        HGDIOBJ oldFont = SelectObject(dc, s.titleFont);
+        SetTextColor(dc, kColTextPrimary);
+        RECT titleRc{S(20.0f), S(titleY), pxW - S(20.0f), S(titleY + 30.0f)};
+        DrawTextW(dc, L"SwiftShot", -1, &titleRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
     }
 
+    // Status line (Arabic RTL).
     const float statusY = titleY + 34.0f;
-    s.brush->SetColor(Hex(0x949BA4));
-    if (s.statusFmt) {
-        s.rt->DrawTextW(s.status.c_str(), static_cast<UINT32>(s.status.size()), s.statusFmt.Get(),
-            D2D1::RectF(20, statusY, static_cast<float>(s.width) - 20, statusY + 24), s.brush.Get());
+    if (s.statusFont) {
+        HGDIOBJ oldFont = SelectObject(dc, s.statusFont);
+        SetTextColor(dc, kColTextMuted);
+        RECT statusRc{S(20.0f), S(statusY), pxW - S(20.0f), S(statusY + 24.0f)};
+        DrawTextW(
+            dc, s.status.c_str(), static_cast<int>(s.status.size()), &statusRc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
     }
 
     // Progress bar.
     const float barY = statusY + 38.0f;
     const float barW = static_cast<float>(s.width) - 80.0f;
-    fillRound(40.0f, barY, barW, 5.0f, 2.5f, Hex(0x313338));
-    const float fillW = std::max(8.0f, barW * (static_cast<float>(std::clamp(s.percent, 0, 100)) / 100.0f));
-    fillRound(40.0f, barY, fillW, 5.0f, 2.5f, s.failed ? Hex(0xDA373C) : Hex(0x5865F2));
+    const int barX = S(40.0f);
+    const int barTop = S(barY);
+    const int barPxW = std::max(1, S(barW));
+    const int barPxH = std::max(4, S(5.0f));
+    const int barRadius = std::max(2, barPxH / 2);
 
+    DrawRoundedBox(dc, barX, barTop, barPxW, barPxH, barRadius, kColBorder, true, kColBorder, 1);
+
+    const float clampedPct = static_cast<float>(std::clamp(s.percent, 0, 100)) / 100.0f;
+    const int fillPxW = std::clamp(S(std::max(8.0f, barW * clampedPct)), 1, barPxW);
+    const COLORREF fillColor = s.failed
+        ? kColError
+        : (s.finished ? kColSuccess : kColAccent);
+    DrawRoundedBox(dc, barX, barTop, fillPxW, barPxH, barRadius, fillColor, true, fillColor, 1);
+
+    // Error details + close button.
     if (s.failed) {
-        s.brush->SetColor(Hex(0xF23F43));
-        if (s.errFmt) {
-            s.rt->DrawTextW(s.errorText.c_str(), static_cast<UINT32>(s.errorText.size()), s.errFmt.Get(),
-                D2D1::RectF(20, barY + 14, static_cast<float>(s.width) - 20, barY + 34), s.brush.Get());
-            s.brush->SetColor(Hex(0x949BA4));
-            s.rt->DrawTextW(s.errorDetail.c_str(), static_cast<UINT32>(s.errorDetail.size()), s.errFmt.Get(),
-                D2D1::RectF(20, barY + 34, static_cast<float>(s.width) - 20, barY + 62), s.brush.Get());
+        if (s.errFont) {
+            HGDIOBJ oldFont = SelectObject(dc, s.errFont);
+            SetTextColor(dc, kColError);
+            RECT errRc{S(20.0f), S(barY + 14.0f), pxW - S(20.0f), S(barY + 34.0f)};
+            DrawTextW(
+                dc, s.errorText.c_str(), static_cast<int>(s.errorText.size()), &errRc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+            SetTextColor(dc, kColTextMuted);
+            RECT detRc{S(20.0f), S(barY + 34.0f), pxW - S(20.0f), S(barY + 62.0f)};
+            DrawTextW(
+                dc, s.errorDetail.c_str(), static_cast<int>(s.errorDetail.size()), &detRc,
+                DT_CENTER | DT_TOP | DT_WORDBREAK | DT_RTLREADING | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
         }
 
         const float btnY = static_cast<float>(s.height) - 46.0f;
-        fillRound(110.0f, btnY, 100.0f, 30.0f, 8.0f, Hex(0x2B2D31));
-        strokeRound(110.0f, btnY, 100.0f, 30.0f, 8.0f, Hex(0x313338));
-        s.brush->SetColor(Hex(0xF2F3F5));
-        if (s.statusFmt) {
-            s.rt->DrawTextW(L"إغلاق", 5, s.statusFmt.Get(), D2D1::RectF(110, btnY, 210, btnY + 30), s.brush.Get());
+        DrawRoundedBox(dc, S(110.0f), S(btnY), S(100.0f), S(30.0f), S(8.0f), kColSurface, true, kColBorder, borderW);
+
+        if (s.statusFont) {
+            HGDIOBJ oldFont = SelectObject(dc, s.statusFont);
+            SetTextColor(dc, kColTextPrimary);
+            RECT btnRc{S(110.0f), S(btnY), S(210.0f), S(btnY + 30.0f)};
+            DrawTextW(dc, L"إغلاق", 5, &btnRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_RTLREADING | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
         }
     }
 
-    if (s.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-        s.iconBmp.Reset();
-        s.brush.Reset();
-        s.rt.Reset();
-    }
+    BitBlt(targetDc, 0, 0, pxW, pxH, dc, 0, 0, SRCCOPY);
 }
 
 LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(hwnd, &ps);
-            if (g_state) RenderSplash(*g_state);
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (g_state) RenderSplash(*g_state, hdc);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -248,9 +354,7 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         const int physW = static_cast<int>(g_state->width * g_state->dpiScale);
                         const int physH = static_cast<int>(g_state->height * g_state->dpiScale);
                         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, physW, physH, SWP_NOMOVE | SWP_NOACTIVATE);
-                        g_state->iconBmp.Reset();
-                        g_state->brush.Reset();
-                        g_state->rt.Reset();
+                        g_state->ReleaseSurface();
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -271,9 +375,8 @@ LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         suggested->bottom - suggested->top,
                         SWP_NOACTIVATE);
                 }
-                g_state->iconBmp.Reset();
-                g_state->brush.Reset();
-                g_state->rt.Reset();
+                g_state->ReleaseSurface();
+                g_state->ReleaseDpiResources();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -341,35 +444,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         state.status = L"جارٍ تثبيت SwiftShot...";
     }
 
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, state.d2d.GetAddressOf());
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(state.dwrite.GetAddressOf()));
-    if (state.dwrite) {
-        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"en-us", &state.titleFmt);
-        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ar-SA", &state.statusFmt);
-        state.dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"ar-SA", &state.errFmt);
-        if (state.titleFmt) {
-            state.titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            state.titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        if (state.statusFmt) {
-            state.statusFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
-            state.statusFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            state.statusFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        if (state.errFmt) {
-            state.errFmt->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
-            state.errFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            state.errFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-    }
-
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = SplashWndProc;
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_INSTALLER));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    static HBRUSH s_bgBrush = CreateSolidBrush(RGB(0x1E, 0x1F, 0x22));
+    static HBRUSH s_bgBrush = CreateSolidBrush(kColBg);
     wc.hbrBackground = s_bgBrush;
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
@@ -394,6 +475,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         sx, sy, physW, physH,
         nullptr, nullptr, hInstance, nullptr);
     if (!state.hwnd) {
+        g_state = nullptr;
         if (SUCCEEDED(coHr)) CoUninitialize();
         return 1;
     }
@@ -419,7 +501,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     DwmSetWindowAttribute(state.hwnd, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(state.hwnd, 33, &cornerPref, sizeof(cornerPref));
-    RenderSplash(state);
     ShowWindow(state.hwnd, SW_SHOW);
     UpdateWindow(state.hwnd);
 
@@ -451,14 +532,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
-    state.iconBmp.Reset();
-    state.brush.Reset();
-    state.rt.Reset();
-    state.titleFmt.Reset();
-    state.statusFmt.Reset();
-    state.errFmt.Reset();
-    state.dwrite.Reset();
-    state.d2d.Reset();
+    state.ReleaseSurface();
+    state.ReleaseDpiResources();
     g_state = nullptr;
     if (SUCCEEDED(coHr)) CoUninitialize();
     return static_cast<int>(msg.wParam);
