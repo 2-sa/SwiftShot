@@ -113,12 +113,34 @@ target_link_libraries(SwiftShot-Setup PRIVATE
     shell32
     ole32
     advapi32
-    d2d1
-    dwrite
     dwmapi
-    windowscodecs
     cabinet
 )
+
+if(MSVC)
+    foreach(_target IN ITEMS swiftshot_core SwiftShot SwiftShot-Setup)
+        target_compile_options(${_target} PRIVATE
+            $<$<CONFIG:Release>:/GL>
+            $<$<CONFIG:Release>:/Gy>
+            $<$<CONFIG:Release>:/Gw>
+        )
+    endforeach()
+    set_target_properties(swiftshot_core PROPERTIES
+        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
+    )
+    target_link_options(swiftshot_core INTERFACE
+        $<$<CONFIG:Release>:/LTCG>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
+    )
+    foreach(_target IN ITEMS SwiftShot SwiftShot-Setup)
+        target_link_options(${_target} PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+        )
+    endforeach()
+endif()
 
 # ------------------------------------------------------------------------------
 # Unit & privacy audit tests (CTest)
