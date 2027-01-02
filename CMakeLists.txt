@@ -71,6 +71,19 @@ target_link_libraries(SwiftShot PRIVATE
     advapi32
     dwmapi
 )
+if(MSVC)
+    target_link_libraries(SwiftShot PRIVATE delayimp)
+    target_link_options(SwiftShot PRIVATE
+        /DELAYLOAD:d2d1.dll
+        /DELAYLOAD:dwrite.dll
+        /DELAYLOAD:windowscodecs.dll
+        /DELAYLOAD:winhttp.dll
+        /DELAYLOAD:bcrypt.dll
+        /DELAYLOAD:comdlg32.dll
+        /DELAYLOAD:dwmapi.dll
+        /DELAYLOAD:oleaut32.dll
+    )
+endif()
 
 # ------------------------------------------------------------------------------
 # Payload packer (MSZIP via Windows Compression API)
@@ -119,6 +132,15 @@ target_link_libraries(SwiftShot-Setup PRIVATE
     windowscodecs
     cabinet
 )
+if(MSVC)
+    target_link_libraries(SwiftShot-Setup PRIVATE delayimp)
+    target_link_options(SwiftShot-Setup PRIVATE
+        /DELAYLOAD:d2d1.dll
+        /DELAYLOAD:dwrite.dll
+        /DELAYLOAD:windowscodecs.dll
+        /DELAYLOAD:dwmapi.dll
+    )
+endif()
 
 # ------------------------------------------------------------------------------
 # Unit & privacy audit tests (CTest)
