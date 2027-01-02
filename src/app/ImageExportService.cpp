@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -13,12 +14,13 @@ using Microsoft::WRL::ComPtr;
 
 namespace swiftshot {
 
-bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
+bool ImageExportService::CopyToClipboard(HWND owner, const PixelBufferView& image) {
     if (image.empty()) {
         return false;
     }
 
-    const size_t imageBytes = static_cast<size_t>(image.stride) * static_cast<size_t>(image.height);
+    const size_t dstRowBytes = static_cast<size_t>(image.width) * 4;
+    const size_t imageBytes = dstRowBytes * static_cast<size_t>(image.height);
     const size_t totalBytes = sizeof(BITMAPINFOHEADER) + imageBytes;
 
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
@@ -44,10 +46,10 @@ bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
 
     uint8_t* dst = ptr + sizeof(bih);
     for (int y = 0; y < image.height; ++y) {
-        const uint8_t* srcRow = image.pixels.data()
+        const uint8_t* srcRow = image.data
             + static_cast<size_t>(image.height - 1 - y) * static_cast<size_t>(image.stride);
-        uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(image.stride);
-        std::memcpy(dstRow, srcRow, static_cast<size_t>(image.stride));
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
+        std::memcpy(dstRow, srcRow, dstRowBytes);
     }
 
     GlobalUnlock(hMem);
@@ -76,7 +78,11 @@ bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
     return true;
 }
 
-bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wstring& filePath, ImageFormat format) {
+bool ImageExportService::CopyToClipboard(HWND owner, const PixelBuffer& image) {
+    return CopyToClipboard(owner, image.View());
+}
+
+bool ImageExportService::SaveCleanImage(const PixelBufferView& image, const std::wstring& filePath, ImageFormat format) {
     if (image.empty() || filePath.empty()) {
         return false;
     }
@@ -131,6 +137,16 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
             if (FAILED(props->Write(1, &option, &varValue))) {
                 break;
             }
+        } else if (format == ImageFormat::Png && props) {
+            PROPBAG2 option{};
+            option.pstrName = const_cast<LPOLESTR>(L"FilterOption");
+            VARIANT varValue{};
+            VariantInit(&varValue);
+            varValue.vt = VT_UI1;
+            varValue.bVal = static_cast<BYTE>(WICPngFilterSub);
+            if (FAILED(props->Write(1, &option, &varValue))) {
+                break;
+            }
         }
 
         hr = frame->Initialize(props.Get());
@@ -149,29 +165,57 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
         }
 
         if (format == ImageFormat::Jpg) {
-            // Convert BGRA32 -> BGR24 explicitly for clean JPEG output with zero metadata.
+            // Convert BGRA32 -> BGR24 in L2-resident 64-row strips for clean JPEG output with zero metadata.
+            constexpr int kStripRows = 64;
             const UINT dstStride = static_cast<UINT>(image.width) * 3;
-            std::vector<uint8_t> bgr(static_cast<size_t>(dstStride) * static_cast<size_t>(image.height));
-            for (int y = 0; y < image.height; ++y) {
-                const uint8_t* srcRow = image.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(image.stride);
-                uint8_t* dstRow = bgr.data() + static_cast<size_t>(y) * static_cast<size_t>(dstStride);
-                for (int x = 0; x < image.width; ++x) {
-                    dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
-                    dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
-                    dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+            const int stripRows = std::min(kStripRows, image.height);
+            std::vector<uint8_t> strip(static_cast<size_t>(dstStride) * static_cast<size_t>(stripRows));
+            hr = S_OK;
+            for (int y0 = 0; y0 < image.height && SUCCEEDED(hr); y0 += stripRows) {
+                const int rows = std::min(stripRows, image.height - y0);
+                for (int r = 0; r < rows; ++r) {
+                    const uint8_t* srcRow = image.data
+                        + static_cast<size_t>(y0 + r) * static_cast<size_t>(image.stride);
+                    uint8_t* dstRow = strip.data() + static_cast<size_t>(r) * static_cast<size_t>(dstStride);
+                    for (int x = 0; x < image.width; ++x) {
+                        dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
+                        dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
+                        dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+                    }
+                }
+                hr = frame->WritePixels(
+                    static_cast<UINT>(rows),
+                    dstStride,
+                    static_cast<UINT>(static_cast<size_t>(dstStride) * static_cast<size_t>(rows)),
+                    strip.data());
+            }
+        } else {
+            const UINT rowBytes = static_cast<UINT>(image.width) * 4;
+            const UINT srcStride = static_cast<UINT>(image.stride);
+            if (srcStride == rowBytes) {
+                hr = frame->WritePixels(
+                    static_cast<UINT>(image.height),
+                    srcStride,
+                    static_cast<UINT>(static_cast<size_t>(srcStride) * static_cast<size_t>(image.height)),
+                    const_cast<BYTE*>(image.data));
+            } else {
+                // Strided sub-view: write first (height - 1) rows with parent stride, then the final
+                // row with tight rowBytes so cbBufferSize never overstates the underlying allocation.
+                hr = S_OK;
+                if (image.height > 1) {
+                    const UINT leadRows = static_cast<UINT>(image.height - 1);
+                    hr = frame->WritePixels(
+                        leadRows,
+                        srcStride,
+                        static_cast<UINT>(static_cast<size_t>(srcStride) * static_cast<size_t>(leadRows)),
+                        const_cast<BYTE*>(image.data));
+                }
+                if (SUCCEEDED(hr)) {
+                    const BYTE* lastRow = image.data
+                        + static_cast<size_t>(image.height - 1) * static_cast<size_t>(image.stride);
+                    hr = frame->WritePixels(1, rowBytes, rowBytes, const_cast<BYTE*>(lastRow));
                 }
             }
-            hr = frame->WritePixels(
-                static_cast<UINT>(image.height),
-                dstStride,
-                static_cast<UINT>(bgr.size()),
-                bgr.data());
-        } else {
-            hr = frame->WritePixels(
-                static_cast<UINT>(image.height),
-                static_cast<UINT>(image.stride),
-                static_cast<UINT>(image.pixels.size()),
-                const_cast<BYTE*>(image.pixels.data()));
         }
         if (SUCCEEDED(hr)) {
             hr = frame->Commit();
@@ -192,6 +236,10 @@ bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wst
         return false;
     }
     return true;
+}
+
+bool ImageExportService::SaveCleanImage(const PixelBuffer& image, const std::wstring& filePath, ImageFormat format) {
+    return SaveCleanImage(image.View(), filePath, format);
 }
 
 std::wstring ImageExportService::BuildDefaultFileName(ImageFormat format) {

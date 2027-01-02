@@ -67,8 +67,10 @@ bool ScreenCaptureService::CaptureVirtualScreen(IntRect& outBounds, PixelBuffer&
     }
 
     // Normalize undefined/zero BI_RGB alpha bytes to 0xFF so Direct2D renders opaque pixels.
-    for (size_t i = 3; i < buf.pixels.size(); i += 4) {
-        buf.pixels[i] = 0xFF;
+    const size_t pixelCount = buf.pixels.size() / 4;
+    auto* px32 = reinterpret_cast<uint32_t*>(buf.pixels.data());
+    for (size_t i = 0; i < pixelCount; ++i) {
+        px32[i] |= 0xFF000000u;
     }
 
     outBounds = IntRect{vx, vy, vw, vh};

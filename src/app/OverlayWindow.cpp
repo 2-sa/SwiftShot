@@ -1954,6 +1954,15 @@ void OverlayWindow::UpdateCursor(int x, int y) {
     SetCursor(LoadCursorW(nullptr, IDC_CROSS));
 }
 
+bool OverlayWindow::HasVectorOrTextAnnotations() const noexcept {
+    for (const auto& item : _undoStack.Items()) {
+        if (item.tool != ToolKind::Pixelate) {
+            return true;
+        }
+    }
+    return false;
+}
+
 PixelBuffer OverlayWindow::ComposeSelection() {
     CommitInlineText();
     if (!_hasSelection || _selection.empty()) {
@@ -2008,8 +2017,10 @@ PixelBuffer OverlayWindow::ComposeSelection() {
 
     WICRect wr{0, 0, crop.width, crop.height};
     wicBmp->CopyPixels(&wr, static_cast<UINT>(crop.stride), static_cast<UINT>(crop.pixels.size()), crop.pixels.data());
-    for (size_t i = 3; i < crop.pixels.size(); i += 4) {
-        crop.pixels[i] = 0xFF;
+    const size_t pixelCount = crop.pixels.size() / 4;
+    auto* px32 = reinterpret_cast<uint32_t*>(crop.pixels.data());
+    for (size_t i = 0; i < pixelCount; ++i) {
+        px32[i] |= 0xFF000000u;
     }
     return crop;
 }
@@ -2018,8 +2029,16 @@ void OverlayWindow::ExecuteCopy() {
     if (_modalDialogOpen || !_hasSelection || _selection.empty()) {
         return;
     }
-    PixelBuffer finalImg = ComposeSelection();
-    if (!finalImg.empty() && ImageExportService::CopyToClipboard(_hwnd, finalImg)) {
+    CommitInlineText();
+    bool copied = false;
+    if (!HasVectorOrTextAnnotations()) {
+        const PixelBufferView view = ActiveBuffer().SubView(_selection);
+        copied = !view.empty() && ImageExportService::CopyToClipboard(_hwnd, view);
+    } else {
+        PixelBuffer finalImg = ComposeSelection();
+        copied = !finalImg.empty() && ImageExportService::CopyToClipboard(_hwnd, finalImg);
+    }
+    if (copied) {
         if (_onNotify) {
             _onNotify(L"SwiftShot", L"نُسخت الصورة إلى الحافظة.");
         }
@@ -2035,8 +2054,16 @@ void OverlayWindow::ExecuteSave() {
     if (_modalDialogOpen || !_hasSelection || _selection.empty()) {
         return;
     }
-    PixelBuffer finalImg = ComposeSelection();
-    if (finalImg.empty()) {
+    CommitInlineText();
+    PixelBuffer composedImg;
+    PixelBufferView exportView{};
+    if (!HasVectorOrTextAnnotations()) {
+        exportView = ActiveBuffer().SubView(_selection);
+    } else {
+        composedImg = ComposeSelection();
+        exportView = composedImg.View();
+    }
+    if (exportView.empty()) {
         if (_onNotify) {
             _onNotify(L"SwiftShot", L"تعذّر تجهيز الصورة للحفظ.");
         }
@@ -2074,7 +2101,7 @@ void OverlayWindow::ExecuteSave() {
     std::shared_ptr<bool> alive = _alive;
     _modalDialogOpen = true;
     const HRESULT showHr = dlg->Show(_hwnd);
-    if (!*alive) {
+    if (!*alive || _closing) {
         return;
     }
     _modalDialogOpen = false;
@@ -2100,7 +2127,7 @@ void OverlayWindow::ExecuteSave() {
                     }
                 }
 
-                if (ImageExportService::SaveCleanImage(finalImg, savePath, fmt)) {
+                if (ImageExportService::SaveCleanImage(exportView, savePath, fmt)) {
                     saved = true;
                     if (_onNotify) {
                         _onNotify(L"SwiftShot", L"حُفظت الصورة بنجاح.");
