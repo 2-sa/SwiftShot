@@ -4,7 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstdlib>
-#include <unordered_map>
+#include <cstring>
 
 namespace swiftshot {
 
@@ -48,43 +48,72 @@ bool ParsePositiveInt(std::string_view sv, int& out) noexcept {
     return true;
 }
 
-// Minimal, strict JSON value representation for GitHub Releases API parsing.
-struct JsonValue {
-    enum class Type { Null, Bool, Number, String, Array, Object };
-    Type type = Type::Null;
-    bool boolVal = false;
-    uint64_t numVal = 0;
-    std::string strVal;
-    std::vector<JsonValue> arrayVal;
-    std::unordered_map<std::string, JsonValue> objectVal;
-
-    const JsonValue* Get(const std::string& key) const {
-        if (type != Type::Object) return nullptr;
-        auto it = objectVal.find(key);
-        return it == objectVal.end() ? nullptr : &it->second;
-    }
-};
-
-class JsonParser {
+// Strict, zero-DOM, single-pass streaming JSON parser for GitHub Releases API.
+// Populates UpdateReleaseInfo directly and skips unknown keys/values in-place
+// with zero heap allocations while preserving full syntax & depth validation.
+class StreamingReleaseJsonParser {
 public:
-    explicit JsonParser(std::string_view input) : _in(input) {}
+    explicit StreamingReleaseJsonParser(std::string_view input) noexcept
+        : _data(input.data()), _size(input.size()) {}
 
-    bool Parse(JsonValue& out) {
+    bool Parse(UpdateReleaseInfo& out) {
         SkipWs();
-        if (!ParseValue(out)) return false;
+        if (_pos >= _size || _data[_pos] != '{') {
+            return false;
+        }
+
+        bool isDraft = false;
+        bool isPrerelease = false;
+        bool hasTagName = false;
+        bool hasHtmlUrl = false;
+        std::string tagName;
+        std::string htmlUrl;
+        std::vector<ReleaseAssetInfo> assets;
+
+        if (!ParseRootObject(isDraft, isPrerelease, hasTagName, tagName, hasHtmlUrl, htmlUrl, assets)) {
+            return false;
+        }
+
         SkipWs();
-        return _pos == _in.size();
+        if (_pos != _size) {
+            return false;
+        }
+
+        if (isDraft || isPrerelease || !hasTagName) {
+            return false;
+        }
+
+        SemVer ver{};
+        if (!SemVer::TryParse(tagName, ver)) {
+            return false;
+        }
+
+        out.tagName = std::move(tagName);
+        out.version = ver;
+        if (hasHtmlUrl && GitHubReleaseParser::IsAllowedGitHubHost(htmlUrl)) {
+            out.htmlUrl = std::move(htmlUrl);
+        }
+        out.assets = std::move(assets);
+        return true;
     }
 
 private:
-    std::string_view _in;
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& d) noexcept : depth(d) { ++depth; }
+        ~DepthGuard() noexcept { --depth; }
+    };
+
+    const char* _data = nullptr;
+    size_t _size = 0;
     size_t _pos = 0;
     int _depth = 0;
+    std::string _keyScratch;
     static constexpr int kMaxJsonDepth = 32;
 
-    void SkipWs() {
-        while (_pos < _in.size()) {
-            const char c = _in[_pos];
+    void SkipWs() noexcept {
+        while (_pos < _size) {
+            const char c = _data[_pos];
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
                 ++_pos;
             } else {
@@ -93,103 +122,160 @@ private:
         }
     }
 
-    bool Match(std::string_view literal) {
-        if (_in.substr(_pos, literal.size()) == literal) {
-            _pos += literal.size();
-            return true;
+    bool Match(std::string_view literal) noexcept {
+        if (_size - _pos < literal.size()) {
+            return false;
         }
-        return false;
+        if (std::memcmp(_data + _pos, literal.data(), literal.size()) != 0) {
+            return false;
+        }
+        _pos += literal.size();
+        return true;
     }
 
-    bool ParseValue(JsonValue& out) {
-        SkipWs();
-        if (_pos >= _in.size()) return false;
-        const char c = _in[_pos];
-        if (c == '"') {
-            out.type = JsonValue::Type::String;
-            return ParseString(out.strVal);
+    bool ParseEscape(std::string& out) {
+        if (_pos >= _size) return false;
+        const char esc = _data[_pos++];
+        switch (esc) {
+            case '"': out.push_back('"'); return true;
+            case '\\': out.push_back('\\'); return true;
+            case '/': out.push_back('/'); return true;
+            case 'b': out.push_back('\b'); return true;
+            case 'f': out.push_back('\f'); return true;
+            case 'n': out.push_back('\n'); return true;
+            case 'r': out.push_back('\r'); return true;
+            case 't': out.push_back('\t'); return true;
+            case 'u': {
+                if (_pos + 4 > _size) return false;
+                uint32_t code = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const char h = _data[_pos++];
+                    if (!IsHexChar(h)) return false;
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') code |= static_cast<uint32_t>(h - '0');
+                    else if (h >= 'a' && h <= 'f') code |= static_cast<uint32_t>(10 + (h - 'a'));
+                    else code |= static_cast<uint32_t>(10 + (h - 'A'));
+                }
+                if (code >= 0x20 && code <= 0x7E) {
+                    out.push_back(static_cast<char>(code));
+                } else {
+                    out.push_back('?');
+                }
+                return true;
+            }
+            default:
+                return false;
         }
-        if (c == '{') return ParseObject(out);
-        if (c == '[') return ParseArray(out);
-        if (c == 't' && Match("true")) {
-            out.type = JsonValue::Type::Bool;
-            out.boolVal = true;
-            return true;
+    }
+
+    bool SkipEscape() noexcept {
+        if (_pos >= _size) return false;
+        const char esc = _data[_pos++];
+        switch (esc) {
+            case '"':
+            case '\\':
+            case '/':
+            case 'b':
+            case 'f':
+            case 'n':
+            case 'r':
+            case 't':
+                return true;
+            case 'u':
+                if (_pos + 4 > _size) return false;
+                for (int i = 0; i < 4; ++i) {
+                    if (!IsHexChar(_data[_pos++])) return false;
+                }
+                return true;
+            default:
+                return false;
         }
-        if (c == 'f' && Match("false")) {
-            out.type = JsonValue::Type::Bool;
-            out.boolVal = false;
-            return true;
-        }
-        if (c == 'n' && Match("null")) {
-            out.type = JsonValue::Type::Null;
-            return true;
-        }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            return ParseNumber(out);
-        }
-        return false;
     }
 
     bool ParseString(std::string& out) {
-        if (_pos >= _in.size() || _in[_pos] != '"') return false;
+        if (_pos >= _size || _data[_pos] != '"') return false;
         ++_pos;
         out.clear();
-        while (_pos < _in.size()) {
-            const char c = _in[_pos++];
-            if (static_cast<unsigned char>(c) < 0x20) return false;
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (_pos >= _in.size()) return false;
-                const char esc = _in[_pos++];
-                switch (esc) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        if (_pos + 4 > _in.size()) return false;
-                        uint32_t code = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = _in[_pos++];
-                            if (!IsHexChar(h)) return false;
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<uint32_t>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<uint32_t>(10 + (h - 'a'));
-                            else code |= static_cast<uint32_t>(10 + (h - 'A'));
-                        }
-                        if (code >= 0x20 && code <= 0x7E) {
-                            out.push_back(static_cast<char>(code));
-                        } else {
-                            out.push_back('?');
-                        }
-                        break;
-                    }
-                    default: return false;
+        size_t spanStart = _pos;
+        while (_pos < _size) {
+            const unsigned char uc = static_cast<unsigned char>(_data[_pos]);
+            if (uc == '"') {
+                if (_pos > spanStart) {
+                    out.append(_data + spanStart, _pos - spanStart);
                 }
-            } else {
-                out.push_back(c);
+                ++_pos;
+                return true;
+            }
+            if (uc == '\\') {
+                if (_pos > spanStart) {
+                    out.append(_data + spanStart, _pos - spanStart);
+                }
+                ++_pos;
+                if (!ParseEscape(out)) return false;
+                spanStart = _pos;
+                continue;
+            }
+            if (uc < 0x20) {
+                return false;
+            }
+            ++_pos;
+        }
+        return false;
+    }
+
+    // Zero-allocation key parser for unescaped keys; falls back to _keyScratch
+    // only when the key contains backslash escapes.
+    bool ParseKey(std::string_view& outKey) {
+        if (_pos >= _size || _data[_pos] != '"') return false;
+        const size_t quotePos = _pos;
+        ++_pos;
+        const size_t start = _pos;
+        while (_pos < _size) {
+            const unsigned char uc = static_cast<unsigned char>(_data[_pos]);
+            if (uc == '"') {
+                outKey = std::string_view(_data + start, _pos - start);
+                ++_pos;
+                return true;
+            }
+            if (uc == '\\') {
+                _pos = quotePos;
+                if (!ParseString(_keyScratch)) return false;
+                outKey = _keyScratch;
+                return true;
+            }
+            if (uc < 0x20) {
+                return false;
+            }
+            ++_pos;
+        }
+        return false;
+    }
+
+    bool SkipString() noexcept {
+        if (_pos >= _size || _data[_pos] != '"') return false;
+        ++_pos;
+        while (_pos < _size) {
+            const unsigned char uc = static_cast<unsigned char>(_data[_pos++]);
+            if (uc == '"') return true;
+            if (uc < 0x20) return false;
+            if (uc == '\\') {
+                if (!SkipEscape()) return false;
             }
         }
         return false;
     }
 
-    bool ParseNumber(JsonValue& out) {
-        out.type = JsonValue::Type::Number;
+    bool ParseNumber(uint64_t& outNum) noexcept {
         bool negative = false;
-        if (_in[_pos] == '-') {
+        if (_pos < _size && _data[_pos] == '-') {
             negative = true;
             ++_pos;
         }
         uint64_t val = 0;
         bool hasDigit = false;
-        while (_pos < _in.size() && _in[_pos] >= '0' && _in[_pos] <= '9') {
+        while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') {
             hasDigit = true;
-            const uint64_t digit = static_cast<uint64_t>(_in[_pos] - '0');
+            const uint64_t digit = static_cast<uint64_t>(_data[_pos] - '0');
             if (val <= (UINT64_MAX - digit) / 10) {
                 val = val * 10 + digit;
             } else {
@@ -198,85 +284,311 @@ private:
             ++_pos;
         }
         if (!hasDigit) return false;
-        // Skip optional fraction/exponent parts.
-        if (_pos < _in.size() && _in[_pos] == '.') {
+        if (_pos < _size && _data[_pos] == '.') {
             ++_pos;
-            while (_pos < _in.size() && _in[_pos] >= '0' && _in[_pos] <= '9') ++_pos;
+            while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') ++_pos;
         }
-        if (_pos < _in.size() && (_in[_pos] == 'e' || _in[_pos] == 'E')) {
+        if (_pos < _size && (_data[_pos] == 'e' || _data[_pos] == 'E')) {
             ++_pos;
-            if (_pos < _in.size() && (_in[_pos] == '+' || _in[_pos] == '-')) ++_pos;
-            while (_pos < _in.size() && _in[_pos] >= '0' && _in[_pos] <= '9') ++_pos;
+            if (_pos < _size && (_data[_pos] == '+' || _data[_pos] == '-')) ++_pos;
+            while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') ++_pos;
         }
-        out.numVal = negative ? 0 : val;
+        outNum = negative ? 0 : val;
         return true;
     }
 
-    bool ParseArray(JsonValue& out) {
-        if (++_depth > kMaxJsonDepth) return false;
-        ++_pos; // '['
-        out.type = JsonValue::Type::Array;
-        SkipWs();
-        if (_pos < _in.size() && _in[_pos] == ']') {
+    bool SkipNumber() noexcept {
+        if (_pos < _size && _data[_pos] == '-') {
             ++_pos;
-            --_depth;
-            return true;
         }
-        while (_pos < _in.size()) {
-            JsonValue elem;
-            if (!ParseValue(elem)) { --_depth; return false; }
-            out.arrayVal.push_back(std::move(elem));
-            SkipWs();
-            if (_pos < _in.size() && _in[_pos] == ',') {
-                ++_pos;
-                continue;
-            }
-            if (_pos < _in.size() && _in[_pos] == ']') {
-                ++_pos;
-                --_depth;
-                return true;
-            }
-            --_depth;
-            return false;
+        bool hasDigit = false;
+        while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') {
+            hasDigit = true;
+            ++_pos;
         }
-        --_depth;
+        if (!hasDigit) return false;
+        if (_pos < _size && _data[_pos] == '.') {
+            ++_pos;
+            while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') ++_pos;
+        }
+        if (_pos < _size && (_data[_pos] == 'e' || _data[_pos] == 'E')) {
+            ++_pos;
+            if (_pos < _size && (_data[_pos] == '+' || _data[_pos] == '-')) ++_pos;
+            while (_pos < _size && _data[_pos] >= '0' && _data[_pos] <= '9') ++_pos;
+        }
+        return true;
+    }
+
+    bool SkipValue() noexcept {
+        SkipWs();
+        if (_pos >= _size) return false;
+        const char c = _data[_pos];
+        if (c == '"') return SkipString();
+        if (c == '{') return SkipObject();
+        if (c == '[') return SkipArray();
+        if (c == 't') return Match("true");
+        if (c == 'f') return Match("false");
+        if (c == 'n') return Match("null");
+        if (c == '-' || (c >= '0' && c <= '9')) return SkipNumber();
         return false;
     }
 
-    bool ParseObject(JsonValue& out) {
-        if (++_depth > kMaxJsonDepth) return false;
-        ++_pos; // '{'
-        out.type = JsonValue::Type::Object;
+    bool SkipArray() noexcept {
+        if (_depth >= kMaxJsonDepth) return false;
+        DepthGuard guard(_depth);
+        ++_pos; // '['
         SkipWs();
-        if (_pos < _in.size() && _in[_pos] == '}') {
+        if (_pos < _size && _data[_pos] == ']') {
             ++_pos;
-            --_depth;
             return true;
         }
-        while (_pos < _in.size()) {
+        while (_pos < _size) {
+            if (!SkipValue()) return false;
             SkipWs();
-            std::string key;
-            if (!ParseString(key)) { --_depth; return false; }
-            SkipWs();
-            if (_pos >= _in.size() || _in[_pos] != ':') { --_depth; return false; }
-            ++_pos;
-            JsonValue val;
-            if (!ParseValue(val)) { --_depth; return false; }
-            out.objectVal.insert_or_assign(std::move(key), std::move(val));
-            SkipWs();
-            if (_pos < _in.size() && _in[_pos] == ',') {
+            if (_pos < _size && _data[_pos] == ',') {
                 ++_pos;
                 continue;
             }
-            if (_pos < _in.size() && _in[_pos] == '}') {
+            if (_pos < _size && _data[_pos] == ']') {
                 ++_pos;
-                --_depth;
                 return true;
             }
-            --_depth;
             return false;
         }
-        --_depth;
+        return false;
+    }
+
+    bool SkipObject() noexcept {
+        if (_depth >= kMaxJsonDepth) return false;
+        DepthGuard guard(_depth);
+        ++_pos; // '{'
+        SkipWs();
+        if (_pos < _size && _data[_pos] == '}') {
+            ++_pos;
+            return true;
+        }
+        while (_pos < _size) {
+            SkipWs();
+            if (!SkipString()) return false;
+            SkipWs();
+            if (_pos >= _size || _data[_pos] != ':') return false;
+            ++_pos;
+            if (!SkipValue()) return false;
+            SkipWs();
+            if (_pos < _size && _data[_pos] == ',') {
+                ++_pos;
+                continue;
+            }
+            if (_pos < _size && _data[_pos] == '}') {
+                ++_pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool ParseBoolOrSkip(bool& outBool) noexcept {
+        SkipWs();
+        if (_pos >= _size) return false;
+        if (_data[_pos] == 't' && Match("true")) {
+            outBool = true;
+            return true;
+        }
+        if (_data[_pos] == 'f' && Match("false")) {
+            outBool = false;
+            return true;
+        }
+        outBool = false;
+        return SkipValue();
+    }
+
+    bool ParseAssetObject(
+        std::vector<ReleaseAssetInfo>& assets,
+        std::string& nameBuf,
+        std::string& urlBuf) {
+        if (_depth >= kMaxJsonDepth) return false;
+        DepthGuard guard(_depth);
+        ++_pos; // '{'
+        SkipWs();
+
+        bool hasName = false;
+        bool hasUrl = false;
+        uint64_t sizeBytes = 0;
+        nameBuf.clear();
+        urlBuf.clear();
+
+        if (_pos < _size && _data[_pos] == '}') {
+            ++_pos;
+            return true;
+        }
+
+        while (_pos < _size) {
+            SkipWs();
+            std::string_view key;
+            if (!ParseKey(key)) return false;
+            SkipWs();
+            if (_pos >= _size || _data[_pos] != ':') return false;
+            ++_pos;
+            SkipWs();
+            if (_pos >= _size) return false;
+
+            if (key == "name") {
+                if (_data[_pos] == '"') {
+                    if (!ParseString(nameBuf)) return false;
+                    hasName = true;
+                } else {
+                    if (!SkipValue()) return false;
+                    hasName = false;
+                    nameBuf.clear();
+                }
+            } else if (key == "browser_download_url") {
+                if (_data[_pos] == '"') {
+                    if (!ParseString(urlBuf)) return false;
+                    hasUrl = true;
+                } else {
+                    if (!SkipValue()) return false;
+                    hasUrl = false;
+                    urlBuf.clear();
+                }
+            } else if (key == "size") {
+                const char c = _data[_pos];
+                if (c == '-' || (c >= '0' && c <= '9')) {
+                    if (!ParseNumber(sizeBytes)) return false;
+                } else {
+                    if (!SkipValue()) return false;
+                    sizeBytes = 0;
+                }
+            } else {
+                if (!SkipValue()) return false;
+            }
+
+            SkipWs();
+            if (_pos < _size && _data[_pos] == ',') {
+                ++_pos;
+                continue;
+            }
+            if (_pos < _size && _data[_pos] == '}') {
+                ++_pos;
+                if (hasName && hasUrl && GitHubReleaseParser::IsAllowedGitHubHost(urlBuf)) {
+                    ReleaseAssetInfo asset;
+                    asset.name = std::move(nameBuf);
+                    asset.downloadUrl = std::move(urlBuf);
+                    asset.sizeBytes = sizeBytes;
+                    assets.push_back(std::move(asset));
+                }
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool ParseAssetsArray(std::vector<ReleaseAssetInfo>& assets) {
+        if (_depth >= kMaxJsonDepth) return false;
+        DepthGuard guard(_depth);
+        ++_pos; // '['
+        SkipWs();
+        if (_pos < _size && _data[_pos] == ']') {
+            ++_pos;
+            return true;
+        }
+
+        std::string nameBuf;
+        std::string urlBuf;
+        while (_pos < _size) {
+            SkipWs();
+            if (_pos >= _size) return false;
+            if (_data[_pos] == '{') {
+                if (!ParseAssetObject(assets, nameBuf, urlBuf)) return false;
+            } else {
+                if (!SkipValue()) return false;
+            }
+            SkipWs();
+            if (_pos < _size && _data[_pos] == ',') {
+                ++_pos;
+                continue;
+            }
+            if (_pos < _size && _data[_pos] == ']') {
+                ++_pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool ParseRootObject(
+        bool& isDraft,
+        bool& isPrerelease,
+        bool& hasTagName,
+        std::string& tagName,
+        bool& hasHtmlUrl,
+        std::string& htmlUrl,
+        std::vector<ReleaseAssetInfo>& assets) {
+        if (_depth >= kMaxJsonDepth) return false;
+        DepthGuard guard(_depth);
+        ++_pos; // '{'
+        SkipWs();
+        if (_pos < _size && _data[_pos] == '}') {
+            ++_pos;
+            return true;
+        }
+
+        while (_pos < _size) {
+            SkipWs();
+            std::string_view key;
+            if (!ParseKey(key)) return false;
+            SkipWs();
+            if (_pos >= _size || _data[_pos] != ':') return false;
+            ++_pos;
+            SkipWs();
+            if (_pos >= _size) return false;
+
+            if (key == "draft") {
+                if (!ParseBoolOrSkip(isDraft)) return false;
+            } else if (key == "prerelease") {
+                if (!ParseBoolOrSkip(isPrerelease)) return false;
+            } else if (key == "tag_name") {
+                if (_data[_pos] == '"') {
+                    if (!ParseString(tagName)) return false;
+                    hasTagName = true;
+                } else {
+                    if (!SkipValue()) return false;
+                    hasTagName = false;
+                    tagName.clear();
+                }
+            } else if (key == "html_url") {
+                if (_data[_pos] == '"') {
+                    if (!ParseString(htmlUrl)) return false;
+                    hasHtmlUrl = true;
+                } else {
+                    if (!SkipValue()) return false;
+                    hasHtmlUrl = false;
+                    htmlUrl.clear();
+                }
+            } else if (key == "assets") {
+                assets.clear();
+                if (_data[_pos] == '[') {
+                    if (!ParseAssetsArray(assets)) return false;
+                } else {
+                    if (!SkipValue()) return false;
+                }
+            } else {
+                if (!SkipValue()) return false;
+            }
+
+            SkipWs();
+            if (_pos < _size && _data[_pos] == ',') {
+                ++_pos;
+                continue;
+            }
+            if (_pos < _size && _data[_pos] == '}') {
+                ++_pos;
+                return true;
+            }
+            return false;
+        }
         return false;
     }
 };
@@ -406,57 +718,8 @@ bool GitHubReleaseParser::IsAllowedGitHubHost(std::string_view url) noexcept {
 
 bool GitHubReleaseParser::TryParseLatestRelease(std::string_view json, UpdateReleaseInfo& out) {
     out = UpdateReleaseInfo{};
-    JsonValue root;
-    JsonParser parser(json);
-    if (!parser.Parse(root) || root.type != JsonValue::Type::Object) {
-        return false;
-    }
-
-    if (const auto* draft = root.Get("draft"); draft && draft->type == JsonValue::Type::Bool && draft->boolVal) {
-        return false;
-    }
-    if (const auto* pre = root.Get("prerelease"); pre && pre->type == JsonValue::Type::Bool && pre->boolVal) {
-        return false;
-    }
-
-    const auto* tagNode = root.Get("tag_name");
-    if (!tagNode || tagNode->type != JsonValue::Type::String) {
-        return false;
-    }
-    SemVer ver{};
-    if (!SemVer::TryParse(tagNode->strVal, ver)) {
-        return false;
-    }
-
-    out.tagName = tagNode->strVal;
-    out.version = ver;
-
-    if (const auto* htmlNode = root.Get("html_url"); htmlNode && htmlNode->type == JsonValue::Type::String) {
-        if (IsAllowedGitHubHost(htmlNode->strVal)) {
-            out.htmlUrl = htmlNode->strVal;
-        }
-    }
-
-    if (const auto* assetsNode = root.Get("assets"); assetsNode && assetsNode->type == JsonValue::Type::Array) {
-        for (const auto& elem : assetsNode->arrayVal) {
-            if (elem.type != JsonValue::Type::Object) continue;
-            const auto* nameNode = elem.Get("name");
-            const auto* urlNode = elem.Get("browser_download_url");
-            if (!nameNode || nameNode->type != JsonValue::Type::String) continue;
-            if (!urlNode || urlNode->type != JsonValue::Type::String) continue;
-            if (!IsAllowedGitHubHost(urlNode->strVal)) continue;
-
-            ReleaseAssetInfo asset;
-            asset.name = nameNode->strVal;
-            asset.downloadUrl = urlNode->strVal;
-            if (const auto* sizeNode = elem.Get("size"); sizeNode && sizeNode->type == JsonValue::Type::Number) {
-                asset.sizeBytes = sizeNode->numVal;
-            }
-            out.assets.push_back(std::move(asset));
-        }
-    }
-
-    return true;
+    StreamingReleaseJsonParser parser(json);
+    return parser.Parse(out);
 }
 
 bool GitHubReleaseParser::TryFindExpectedSha256(
