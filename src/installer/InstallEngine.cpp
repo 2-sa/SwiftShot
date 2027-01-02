@@ -7,9 +7,12 @@
 #include <TlHelp32.h>
 #include <compressapi.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <vector>
 
 namespace swiftshot::installer {
@@ -20,6 +23,7 @@ constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersi
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValueName[] = L"SwiftShot";
 constexpr wchar_t kAppExeName[] = L"SwiftShot.exe";
+constexpr wchar_t kAppMutexName[] = L"Local\\SwiftShot_SingleInstance_Mutex";
 constexpr wchar_t kUninstallExeName[] = L"SwiftShot-Uninstall.exe";
 constexpr wchar_t kShortcutName[] = L"SwiftShot.lnk";
 
@@ -129,6 +133,15 @@ bool RetryIo(const std::function<bool()>& fn, int maxAttempts = 5, DWORD baseDel
 }
 
 void StopRunningSwiftShot() {
+    // Fast-path: SwiftShot holds kAppMutexName for its entire lifetime.
+    // If it does not exist, no instance is running in this session — skip CreateToolhelp32Snapshot.
+    HANDLE appMutex = OpenMutexW(SYNCHRONIZE, FALSE, kAppMutexName);
+    if (appMutex) {
+        CloseHandle(appMutex);
+    } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+        return;
+    }
+
     const DWORD selfPid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
@@ -147,20 +160,20 @@ void StopRunningSwiftShot() {
     }
     CloseHandle(snap);
 
-    // Send graceful WM_CLOSE first so SwiftShot removes its tray icon cleanly.
-    for (DWORD pid : pids) {
-        struct EnumCtx { DWORD targetPid; };
-        EnumCtx ctx{pid};
-        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<EnumCtx*>(lp);
-            DWORD winPid = 0;
-            GetWindowThreadProcessId(hwnd, &winPid);
-            if (winPid == c->targetPid) {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
+    if (pids.empty()) {
+        return;
     }
+
+    // Send graceful WM_CLOSE in a single EnumWindows pass so SwiftShot removes its tray icon cleanly.
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        const auto* targetPids = reinterpret_cast<const std::vector<DWORD>*>(lp);
+        DWORD winPid = 0;
+        GetWindowThreadProcessId(hwnd, &winPid);
+        if (std::find(targetPids->begin(), targetPids->end(), winPid) != targetPids->end()) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&pids));
 
     for (DWORD pid : pids) {
         HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
@@ -209,10 +222,8 @@ bool ExtractEmbeddedPayload(const std::wstring& destPath, std::wstring& outError
         return false;
     }
 
-    std::vector<uint8_t> output;
-    try {
-        output.resize(static_cast<size_t>(expectedRawLen));
-    } catch (...) {
+    std::unique_ptr<uint8_t[]> output(new (std::nothrow) uint8_t[static_cast<size_t>(expectedRawLen)]);
+    if (!output) {
         outError = L"Insufficient memory to extract payload.";
         return false;
     }
@@ -222,8 +233,8 @@ bool ExtractEmbeddedPayload(const std::wstring& destPath, std::wstring& outError
         decomp.handle,
         const_cast<uint8_t*>(compPtr),
         compLen,
-        output.data(),
-        output.size(),
+        output.get(),
+        static_cast<SIZE_T>(expectedRawLen),
         &outBytes);
     const DWORD decompErr = ok ? 0 : GetLastError();
 
@@ -236,20 +247,36 @@ bool ExtractEmbeddedPayload(const std::wstring& destPath, std::wstring& outError
         return false;
     }
 
-    bool wroteOk = false;
-    {
-        std::ofstream out(std::filesystem::path(destPath), std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            outError = L"Cannot write temporary executable.";
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(output.data()), static_cast<std::streamsize>(outBytes));
-        out.flush();
-        wroteOk = out.good();
+    HANDLE hFile = CreateFileW(
+        destPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        outError = L"Cannot write temporary executable.";
+        return false;
     }
+
+    const uint8_t* writePtr = output.get();
+    size_t remaining = static_cast<size_t>(outBytes);
+    bool wroteOk = true;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 16ULL * 1024 * 1024));
+        DWORD written = 0;
+        if (!WriteFile(hFile, writePtr, chunk, &written, nullptr) || written == 0) {
+            wroteOk = false;
+            break;
+        }
+        writePtr += written;
+        remaining -= written;
+    }
+    CloseHandle(hFile);
+
     if (!wroteOk) {
-        std::error_code rmEc;
-        std::filesystem::remove(std::filesystem::path(destPath), rmEc);
+        DeleteFileW(destPath.c_str());
         outError = L"Disk write failed.";
         return false;
     }
@@ -335,52 +362,41 @@ bool IsSafeCanonicalInstallDir(const std::wstring& dir) {
     if (dir.empty() || IsReparsePoint(dir)) {
         return false;
     }
-    std::error_code ec1, ec2;
+    const std::wstring defaultDir = InstallEngine::DefaultInstallDirectory();
+    std::error_code ec1;
     const auto canonDir = std::filesystem::weakly_canonical(std::filesystem::path(dir), ec1);
-    const auto canonDefault = std::filesystem::weakly_canonical(
-        std::filesystem::path(InstallEngine::DefaultInstallDirectory()), ec2);
-    if (ec1 || ec2 || canonDir.empty() || canonDefault.empty()) {
+    if (ec1 || canonDir.empty()) {
+        return false;
+    }
+    if (_wcsicmp(dir.c_str(), defaultDir.c_str()) == 0) {
+        return true;
+    }
+    std::error_code ec2;
+    const auto canonDefault = std::filesystem::weakly_canonical(std::filesystem::path(defaultDir), ec2);
+    if (ec2 || canonDefault.empty()) {
         return false;
     }
     return _wcsicmp(canonDir.c_str(), canonDefault.c_str()) == 0;
 }
 
-std::wstring ResolveInstalledDir() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS && key) {
-        DWORD type = 0;
-        DWORD size = 0;
-        if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, nullptr, &size) == ERROR_SUCCESS
-            && type == REG_SZ && size > sizeof(wchar_t) && size < 65536) {
-            std::wstring buf(size / sizeof(wchar_t), L'\0');
-            if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &size) == ERROR_SUCCESS) {
-                while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
-                if (IsSafeCanonicalInstallDir(buf)) {
-                    RegCloseKey(key);
-                    return InstallEngine::DefaultInstallDirectory();
-                }
-            }
-        }
-        RegCloseKey(key);
-    }
-    return InstallEngine::DefaultInstallDirectory();
-}
-
 } // namespace
 
 std::wstring InstallEngine::DefaultInstallDirectory() {
-    PWSTR raw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
-        std::wstring path = std::wstring(raw) + L"\\Programs\\SwiftShot";
-        CoTaskMemFree(raw);
-        return path;
-    }
-    wchar_t envBuf[MAX_PATH]{};
-    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::wstring(envBuf, len) + L"\\Programs\\SwiftShot";
-    }
-    return L"C:\\Programs\\SwiftShot";
+    static const std::wstring cached = []() -> std::wstring {
+        PWSTR raw = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
+            std::wstring path = std::wstring(raw) + L"\\Programs\\SwiftShot";
+            CoTaskMemFree(raw);
+            return path;
+        }
+        wchar_t envBuf[MAX_PATH]{};
+        const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::wstring(envBuf, len) + L"\\Programs\\SwiftShot";
+        }
+        return L"C:\\Programs\\SwiftShot";
+    }();
+    return cached;
 }
 
 InstallResult InstallEngine::Install(const ProgressFn& progress) {
@@ -455,9 +471,37 @@ InstallResult InstallEngine::Install(const ProgressFn& progress) {
     return result;
 }
 
-InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
+void InstallEngine::ScheduleUninstallSelfCleanup() {
+    const std::wstring installDir = DefaultInstallDirectory();
+    if (!IsSafeCanonicalInstallDir(installDir)) {
+        return;
+    }
+    const std::wstring uninstPath = installDir + L"\\" + kUninstallExeName;
+
+    // Self-cleanup: use pinned System32\cmd.exe only when path has zero cmd metacharacters;
+    // otherwise schedule safe delayed cleanup on reboot.
+    const std::wstring cmdExe = GetSystemCmdExePath();
+    if (!cmdExe.empty() && !HasCmdMetaChars(installDir)) {
+        std::wstring cmdLine = L"\"" + cmdExe + L"\" /d /v:off /c for /l %i in (1,1,15) do (rmdir /s /q \""
+            + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0 & ping -n 2 127.0.0.1 >nul)";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(cmdExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    } else {
+        MoveFileExW(uninstPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+InstallResult InstallEngine::Uninstall(const ProgressFn& progress, bool deferSelfCleanup) {
     InstallResult result;
-    const std::wstring installDir = ResolveInstalledDir();
+    const std::wstring installDir = DefaultInstallDirectory();
 
     if (progress) progress(20, L"إغلاق SwiftShot...");
     StopRunningSwiftShot();
@@ -480,27 +524,9 @@ InstallResult InstallEngine::Uninstall(const ProgressFn& progress) {
     if (progress) progress(85, L"حذف الملفات...");
     if (IsSafeCanonicalInstallDir(installDir)) {
         const std::wstring appPath = installDir + L"\\" + kAppExeName;
-        const std::wstring uninstPath = installDir + L"\\" + kUninstallExeName;
         std::filesystem::remove(std::filesystem::path(appPath), ec);
-
-        // Self-cleanup: use pinned System32\cmd.exe only when path has zero cmd metacharacters;
-        // otherwise schedule safe delayed cleanup on reboot.
-        const std::wstring cmdExe = GetSystemCmdExePath();
-        if (!cmdExe.empty() && !HasCmdMetaChars(installDir)) {
-            std::wstring cmdLine = L"\"" + cmdExe + L"\" /d /v:off /c for /l %i in (1,1,15) do (rmdir /s /q \""
-                + installDir + L"\" 2>nul & if not exist \"" + installDir + L"\" exit /b 0 & ping -n 2 127.0.0.1 >nul)";
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(cmdExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
-        } else {
-            MoveFileExW(uninstPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-            MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (!deferSelfCleanup) {
+            ScheduleUninstallSelfCleanup();
         }
     }
 

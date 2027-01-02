@@ -419,7 +419,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     DwmSetWindowAttribute(state.hwnd, 20, &darkMode, sizeof(darkMode));
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(state.hwnd, 33, &cornerPref, sizeof(cornerPref));
-    RenderSplash(state);
     ShowWindow(state.hwnd, SW_SHOW);
     UpdateWindow(state.hwnd);
 
@@ -435,7 +434,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
             }
         };
         InstallResult res = uninstall
-            ? InstallEngine::Uninstall(progress)
+            ? InstallEngine::Uninstall(progress, /*deferSelfCleanup=*/true)
             : InstallEngine::Install(progress);
         auto* heapRes = new InstallResult(std::move(res));
         std::lock_guard<std::mutex> lock(alive->mtx);
@@ -451,6 +450,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    const bool scheduleSelfCleanup = state.uninstallMode && state.finished && !state.failed;
+
     state.iconBmp.Reset();
     state.brush.Reset();
     state.rt.Reset();
@@ -461,5 +462,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     state.d2d.Reset();
     g_state = nullptr;
     if (SUCCEEDED(coHr)) CoUninitialize();
+    if (scheduleSelfCleanup) {
+        InstallEngine::ScheduleUninstallSelfCleanup();
+    }
     return static_cast<int>(msg.wParam);
 }

@@ -18,7 +18,8 @@ public:
 
     static std::wstring DefaultInstallDirectory();
     static InstallResult Install(const ProgressFn& progress);
-    static InstallResult Uninstall(const ProgressFn& progress);
+    static InstallResult Uninstall(const ProgressFn& progress, bool deferSelfCleanup = false);
+    static void ScheduleUninstallSelfCleanup();
     static bool LaunchInstalledApp(const std::wstring& exePath);
 };
 
