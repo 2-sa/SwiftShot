@@ -95,6 +95,7 @@ private:
     std::wstring _updateStatus;
     std::shared_ptr<AliveState> _aliveState;
     int _hoverId = -1;
+    bool _trackingMouseLeave = false;
 };
 
 } // namespace swiftshot

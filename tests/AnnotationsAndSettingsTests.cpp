@@ -39,6 +39,55 @@ SWIFTSHOT_TEST(ColorRgba_HsvRoundTripAndPrimaries) {
     }
 }
 
+SWIFTSHOT_TEST(ColorRgba_ToHexAndFromHsvExhaustiveEdges) {
+    // Hex formatting across boundary channel values.
+    ASSERT_EQ((ColorRgba{0x00, 0x00, 0x00, 0xFF}).ToHex(), std::string("#000000"));
+    ASSERT_EQ((ColorRgba{0xFF, 0xFF, 0xFF, 0xFF}).ToHex(), std::string("#FFFFFF"));
+    ASSERT_EQ((ColorRgba{0x09, 0x0A, 0xF0, 0xFF}).ToHex(), std::string("#090AF0"));
+    ASSERT_EQ((ColorRgba{0x12, 0xAB, 0xCD, 0x80}).ToHex(), std::string("#12ABCD"));
+
+    // All 6 HSV sectors (0, 60, 120, 180, 240, 300) and wrap-around / negative hues.
+    ASSERT_EQ(ColorRgba::FromHsv(0.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF0000"));
+    ASSERT_EQ(ColorRgba::FromHsv(60.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FFFF00"));
+    ASSERT_EQ(ColorRgba::FromHsv(120.0f, 1.0f, 1.0f), ColorRgba::FromHex("#00FF00"));
+    ASSERT_EQ(ColorRgba::FromHsv(180.0f, 1.0f, 1.0f), ColorRgba::FromHex("#00FFFF"));
+    ASSERT_EQ(ColorRgba::FromHsv(240.0f, 1.0f, 1.0f), ColorRgba::FromHex("#0000FF"));
+    ASSERT_EQ(ColorRgba::FromHsv(300.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF00FF"));
+
+    // Wrap-around and negative hues.
+    ASSERT_EQ(ColorRgba::FromHsv(360.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF0000"));
+    ASSERT_EQ(ColorRgba::FromHsv(420.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FFFF00"));
+    ASSERT_EQ(ColorRgba::FromHsv(720.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF0000"));
+    ASSERT_EQ(ColorRgba::FromHsv(-60.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF00FF"));
+    ASSERT_EQ(ColorRgba::FromHsv(-120.0f, 1.0f, 1.0f), ColorRgba::FromHex("#0000FF"));
+    ASSERT_EQ(ColorRgba::FromHsv(-360.0f, 1.0f, 1.0f), ColorRgba::FromHex("#FF0000"));
+    ASSERT_EQ(ColorRgba::FromHsv(-480.0f, 1.0f, 1.0f), ColorRgba::FromHex("#0000FF"));
+
+    // Grays (saturation = 0) and out-of-range S/V clamping.
+    for (int v = 0; v <= 255; v += 15) {
+        const float vf = static_cast<float>(v) / 255.0f;
+        const ColorRgba gray = ColorRgba::FromHsv(137.0f, 0.0f, vf);
+        ASSERT_EQ(gray.r, static_cast<uint8_t>(v));
+        ASSERT_EQ(gray.g, static_cast<uint8_t>(v));
+        ASSERT_EQ(gray.b, static_cast<uint8_t>(v));
+        ASSERT_EQ(gray.ToHex(), (ColorRgba{static_cast<uint8_t>(v), static_cast<uint8_t>(v), static_cast<uint8_t>(v), 0xFF}).ToHex());
+    }
+    ASSERT_EQ(ColorRgba::FromHsv(120.0f, 2.0f, 2.0f), ColorRgba::FromHex("#00FF00"));
+    ASSERT_EQ(ColorRgba::FromHsv(120.0f, -1.0f, -1.0f), ColorRgba::FromHex("#000000"));
+
+    // Dense RGB grid round-trip (17x17x17 = 4,913 colors).
+    for (int r = 0; r <= 255; r += 15) {
+        for (int g = 0; g <= 255; g += 15) {
+            for (int b = 0; b <= 255; b += 15) {
+                const ColorRgba orig{static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b), 0xFF};
+                const auto hsv = orig.ToHsv();
+                const ColorRgba rt = ColorRgba::FromHsv(hsv.h, hsv.s, hsv.v, orig.a);
+                ASSERT_EQ(rt, orig);
+            }
+        }
+    }
+}
+
 SWIFTSHOT_TEST(UndoRedoStack_PushUndoRedoAndBranchClear) {
     UndoRedoStack stack;
     ASSERT_FALSE(stack.CanUndo());
